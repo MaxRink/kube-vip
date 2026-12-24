@@ -15,6 +15,7 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/bgp"
 	"github.com/kube-vip/kube-vip/pkg/cluster"
 	"github.com/kube-vip/kube-vip/pkg/election"
+	"github.com/kube-vip/kube-vip/pkg/endpoints"
 	"github.com/kube-vip/kube-vip/pkg/endpoints/providers"
 	"github.com/kube-vip/kube-vip/pkg/instance"
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
@@ -68,6 +69,7 @@ type Processor struct {
 	serviceLock          *ServiceLock
 	electionCoordinators *serviceelection.Manager
 	electionLoops        sync.Map
+	serviceEgress        sync.Map
 
 	bgpServer *bgp.Server
 
@@ -89,6 +91,19 @@ type Processor struct {
 	TunnelMgr wireguard.ServiceTunnelManager
 
 	routeMgr *route.Manager
+
+	// shuttingDown makes Service teardown leave node labels to the manager's
+	// final cleanup, so exiting never waits on the API per Service.
+	shuttingDown atomic.Bool
+
+	// nodeLabelMu protects nodeLabelClaims and nodeLabelPatches and is never
+	// held across a node patch. nodeLabelClaims holds the node labels of the
+	// Services this process provides, keyed by instance UID. nodeLabelPatches
+	// maps a label key to a channel closed when its in-flight patch is done.
+	// Lock order: Service lock before nodeLabelMu.
+	nodeLabelMu      sync.Mutex
+	nodeLabelClaims  map[types.UID]map[string]string
+	nodeLabelPatches map[string]chan struct{}
 }
 
 // labelManager is the interface for the node label manager to add/remove labels
@@ -151,9 +166,12 @@ func (p *Processor) Reconcile(ctx context.Context, event watch.Event, serviceFun
 		return p.deleteTrackedService(svc)
 	}
 
-	// Check if we ignore this service
+	// Opting out also retires any existing kube-vip ownership.
 	if svc.Annotations[kubevip.LoadbalancerIgnore] == "true" {
 		log.Info("ignore annotation for kube-vip", "service name", svc.Name)
+		if _, tracked := p.svcMap.Load(svc.UID); tracked || p.findServiceInstance(svc) != nil {
+			return p.deleteTrackedService(svc)
+		}
 		return nil
 	}
 
@@ -198,6 +216,9 @@ func (p *Processor) Reconcile(ctx context.Context, event watch.Event, serviceFun
 		}()
 
 		svcInstance = p.findServiceInstance(svc)
+		if err := validateBGPForwardingNode(p.config, svc); err != nil {
+			return err
+		}
 		_, usesCommonLease := svc.Annotations[kubevip.ServiceLease]
 		if usesCommonLease && svc.Spec.ExternalTrafficPolicy != v1.ServiceExternalTrafficPolicyTypeCluster {
 			metrics.ServiceReconcileErrorsTotal.WithLabelValues(svc.Namespace, svc.Name, "invalid_config").Inc()
@@ -413,6 +434,10 @@ func (p *Processor) validateServiceVIPConflict(claim, other *serviceVIPClaim) er
 		return nil
 	}
 	for _, address := range claim.addresses {
+		// 0.0.0.0 and :: request a DHCP lease, so each Service gets its own address.
+		if ip := net.ParseIP(address); ip != nil && ip.IsUnspecified() {
+			continue
+		}
 		for _, otherAddress := range other.addresses {
 			if address == otherAddress {
 				return fmt.Errorf("VIP %q cannot be shared with service %s/%s", address, other.namespace, other.name)
@@ -448,13 +473,12 @@ func (p *Processor) RecoverAddresses(ctx context.Context) error {
 		return nil
 	}
 
-	services, err := p.clientSet.CoreV1().Services(p.config.ServiceNamespace).List(ctx, metav1.ListOptions{})
+	services, err := p.listServices(ctx)
 	if err != nil {
 		return fmt.Errorf("list Services for address recovery: %w", err)
 	}
 	desiredServiceVIPs := make(map[string]struct{})
-	for index := range services.Items {
-		service := &services.Items[index]
+	for _, service := range services {
 		if !p.serviceOwnsRecoverableVIP(service) {
 			continue
 		}
@@ -469,8 +493,7 @@ func (p *Processor) RecoverAddresses(ctx context.Context) error {
 			return err
 		}
 	}
-	for index := range services.Items {
-		service := &services.Items[index]
+	for _, service := range services {
 		if !p.serviceOwnsRecoverableVIP(service) {
 			continue
 		}
@@ -689,8 +712,7 @@ func (p *Processor) Delete(event watch.Event, forcedOnly bool) error {
 }
 
 func serviceMatchesWatcher(svc *v1.Service, forcedOnly bool) bool {
-	forced := svc.Annotations[kubevip.ForcePerServiceElection] == "true"
-	return forcedOnly == forced
+	return forcedOnly == forcesPerServiceElection(svc)
 }
 
 func (p *Processor) deleteTrackedService(svc *v1.Service) error {
@@ -701,8 +723,15 @@ func (p *Processor) deleteTrackedService(svc *v1.Service) error {
 		return err
 	}
 
-	if err := p.deleteService(cleanupCtx, svc.UID, svcCtx); err != nil {
-		return fmt.Errorf("delete service %s/%s: %w", svc.Namespace, svc.Name, err)
+	deleteErr := p.deleteService(cleanupCtx, svc.UID, svcCtx)
+	if deleteErr != nil {
+		tracked, lockErr := p.hasTrackedServiceInstance(svc)
+		if lockErr != nil {
+			return fmt.Errorf("delete service %s/%s: %w", svc.Namespace, svc.Name, errors.Join(deleteErr, lockErr))
+		}
+		if tracked {
+			return fmt.Errorf("delete service %s/%s: %w", svc.Namespace, svc.Name, deleteErr)
+		}
 	}
 	if svcCtx != nil {
 		p.svcMap.CompareAndDelete(svc.UID, svcCtx)
@@ -710,9 +739,23 @@ func (p *Processor) deleteTrackedService(svc *v1.Service) error {
 	// Drop the per-service election series so a recreated service starts clean.
 	metrics.ServiceElectionLoops.DeleteLabelValues(svc.Namespace, svc.Name)
 	p.updateActiveServicesMetric()
+	if deleteErr != nil {
+		return fmt.Errorf("delete service %s/%s: %w", svc.Namespace, svc.Name, deleteErr)
+	}
 	log.Info("(svcs) deleted", "service name", svc.Name, "namespace", svc.Namespace)
 
 	return nil
+}
+
+func (p *Processor) hasTrackedServiceInstance(svc *v1.Service) (tracked bool, retErr error) {
+	p.serviceLock.Lock(svc.UID)
+	defer func() {
+		if err := p.serviceLock.Unlock(svc.UID); err != nil {
+			log.Error("failed to release service lock", "uid", svc.UID, "err", err)
+			retErr = errors.Join(retErr, err)
+		}
+	}()
+	return p.findServiceInstance(svc) != nil, nil
 }
 
 // retireServiceContext preemptively cancels the published Service context before
@@ -778,15 +821,28 @@ func (p *Processor) Stop() {
 			cluster.StopAndWait()
 		}
 		instance.AddCalled = false
+		p.releaseNodeLabels(uid)
 		if err := p.serviceLock.Unlock(uid); err != nil {
 			log.Error("failed to release service lock", "uid", uid, "err", err)
 		}
 	}
 }
 
+// BeginShutdown marks the processor as exiting. Service teardown then still
+// releases the datapath but skips node label removal; the caller removes the
+// labels in one bounded batch after all Services have stopped.
+func (p *Processor) BeginShutdown() {
+	if p != nil {
+		p.shuttingDown.Store(true)
+	}
+}
+
 // WaitForElectionCampaigns blocks until all Service election campaigns have
 // stopped. Callers must first stop the watchers that can start new campaigns.
 func (p *Processor) WaitForElectionCampaigns() {
+	if p == nil || p.electionCoordinators == nil {
+		return
+	}
 	p.electionCoordinators.Wait()
 }
 
@@ -878,6 +934,7 @@ func (p *Processor) dropCancelledServiceContext(svc *v1.Service, svcCtx *service
 	}
 	if serviceInstance := p.findServiceInstance(svc); serviceInstance != nil {
 		serviceInstance.AddCalled = false
+		p.releaseNodeLabels(serviceInstance.UID())
 	}
 	p.svcMap.CompareAndDelete(svc.UID, svcCtx)
 	return nil
@@ -915,13 +972,45 @@ func serviceSnapshotChanged(original, svc *v1.Service) bool {
 		!reflect.DeepEqual(originalServiceHostnames, svcHostnames) ||
 		// ExternalTrafficPolicy changed
 		svc.Spec.ExternalTrafficPolicy != original.Spec.ExternalTrafficPolicy ||
+		// Endpointless reconciliation changes whether election waits for endpoints.
+		endpoints.AllowsReconcileWithoutEndpoints(svc) != endpoints.AllowsReconcileWithoutEndpoints(original) ||
+		// BGP forwarding mode changes require a fresh endpoint watcher.
+		svc.Annotations[kubevip.BGPForwardingNode] != original.Annotations[kubevip.BGPForwardingNode] ||
 		// IP stack configuration changed
 		!reflect.DeepEqual(svc.Spec.IPFamilies, original.Spec.IPFamilies) ||
 		!ipFamilyPolicyEqual(svc.Spec.IPFamilyPolicy, original.Spec.IPFamilyPolicy) ||
 		// DDNS was disabled/enabled
 		svc.Annotations[kubevip.ServiceDDNS] != original.Annotations[kubevip.ServiceDDNS] ||
 		// lease name was changed
-		svc.Annotations[kubevip.ServiceLease] != original.Annotations[kubevip.ServiceLease]
+		svc.Annotations[kubevip.ServiceLease] != original.Annotations[kubevip.ServiceLease] ||
+		// the Service moved between the regular and the on-demand election
+		// watcher. Both watchers share this processor, and the one that no
+		// longer matches ignores the Service, so the one that now matches
+		// must restart its lifecycle.
+		forcesPerServiceElection(svc) != forcesPerServiceElection(original)
+}
+
+func forcesPerServiceElection(svc *v1.Service) bool {
+	return svc.Annotations[kubevip.ForcePerServiceElection] == "true"
+}
+
+func validateBGPForwardingNode(config *kubevip.Config, svc *v1.Service) error {
+	if svc.Annotations[kubevip.BGPForwardingNode] != "true" {
+		return nil
+	}
+	if !config.EnableBGP || config.EnableARP || config.EnableRoutingTable || config.EnableWireguard ||
+		config.EnableLeaderElection || kubevip.UsesServiceElection(config, svc) {
+		return fmt.Errorf("annotation %q requires BGP mode without leader election", kubevip.BGPForwardingNode)
+	}
+	if config.BGPConfig.MpbgpNexthop != "" {
+		return fmt.Errorf("annotation %q cannot be combined with MP-BGP next-hop rewriting", kubevip.BGPForwardingNode)
+	}
+	for _, peer := range config.BGPConfig.Peers {
+		if peer.MpbgpNexthop != "" {
+			return fmt.Errorf("annotation %q cannot be combined with MP-BGP next-hop rewriting", kubevip.BGPForwardingNode)
+		}
+	}
+	return nil
 }
 
 func ipFamilyPolicyEqual(first, second *v1.IPFamilyPolicy) bool {

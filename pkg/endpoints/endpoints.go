@@ -52,14 +52,18 @@ type ServiceLocker interface {
 
 func NewEndpointProcessor(config *kubevip.Config, provider providers.Provider, bgpServer *bgp.Server,
 	findServiceInstance serviceInstanceFinder, tunnelMgr wireguard.ServiceTunnelManager, routeMgr *route.Manager,
-	serviceLocks ServiceLocker) *Processor {
+	serviceLocks ServiceLocker, clients ...kubernetes.Interface) *Processor {
+	worker := newEndpointWorker(config, provider, bgpServer, tunnelMgr, routeMgr)
+	if bgpWorker, ok := worker.(*BGP); ok && len(clients) > 0 {
+		bgpWorker.client = clients[0]
+	}
 	return &Processor{
 		config:              config,
 		provider:            provider,
 		bgpServer:           bgpServer,
 		findServiceInstance: findServiceInstance,
 		serviceLocks:        serviceLocks,
-		worker:              newEndpointWorker(config, provider, bgpServer, tunnelMgr, routeMgr),
+		worker:              worker,
 	}
 }
 
@@ -137,7 +141,7 @@ func (p *Processor) reconcileEndpointState(svcCtx *servicecontext.Context, event
 			result.skip = skip
 			return result, err
 		}
-	} else if shouldAllowReconcileWithoutEndpoints(service) {
+	} else if AllowsReconcileWithoutEndpoints(service) {
 		// Explicit opt-in for controllers that create LoadBalancer services without endpoints.
 		if skip, err := p.makeServiceReady(svcCtx, service, result.instance, wg, "endpointless"); err != nil {
 			result.skip = skip
@@ -148,7 +152,16 @@ func (p *Processor) reconcileEndpointState(svcCtx *servicecontext.Context, event
 		result.invalidateReadiness = true
 	}
 
-	result.updatedService, result.annotationsChanged = p.updateAnnotations(service, result.instance, lastKnownGoodEndpoint, clientSet)
+	annotationEndpoint := *lastKnownGoodEndpoint
+	if result.invalidateReadiness {
+		// Preserve the old endpoint for teardown, but persist the empty desired
+		// endpoint before cleanup resets lastKnownGoodEndpoint.
+		annotationEndpoint = ""
+	}
+	if service.Annotations[kubevip.Egress] == "true" {
+		svcCtx.SetEgressEndpoint(annotationEndpoint)
+	}
+	result.updatedService, result.annotationsChanged = p.updateAnnotations(service, result.instance, &annotationEndpoint, clientSet)
 	return result, nil
 }
 
@@ -158,7 +171,7 @@ func (p *Processor) makeServiceReady(svcCtx *servicecontext.Context, service *v1
 		return true, err
 	}
 	svcCtx.SignalReadiness()
-	if p.shouldProcessInstance() {
+	if p.shouldProcessInstance(service) {
 		if err := p.worker.processInstance(svcCtx.Ctx, &svcCtx.ConfiguredNetworks, service, inst); err != nil {
 			return false, fmt.Errorf("failed to process %s instance: %w", endpointState, err)
 		}
@@ -196,8 +209,8 @@ func (p *Processor) applyEvent(svcCtx *servicecontext.Context, event watch.Event
 // shouldProcessInstance reports whether this node has to program the datapath
 // itself, rather than waiting to be told to by a leader election callback.
 // WireGuard always reprograms, because its DNAT rules are per-endpoint.
-func (p *Processor) shouldProcessInstance() bool {
-	return (!p.config.EnableServicesElection && !p.config.EnableLeaderElection) || p.config.EnableWireguard
+func (p *Processor) shouldProcessInstance(service *v1.Service) bool {
+	return (!kubevip.UsesServiceElection(p.config, service) && !p.config.EnableLeaderElection) || p.config.EnableWireguard
 }
 
 // handleNoEndpoints tears down everything backing a service that no longer has
@@ -205,7 +218,7 @@ func (p *Processor) shouldProcessInstance() bool {
 func (p *Processor) handleNoEndpoints(svcCtx *servicecontext.Context, service *v1.Service, inst *instance.Instance, lastKnownGoodEndpoint *string) {
 	p.worker.clear(svcCtx.Ctx, &svcCtx.ConfiguredNetworks, lastKnownGoodEndpoint, service, inst)
 	stopWorkers := p.config.EnableARP || (p.config.EnableRoutingTable && p.config.EnableLeaderElection)
-	if stopWorkers && !p.config.EnableServicesElection {
+	if stopWorkers && !kubevip.UsesServiceElection(p.config, service) {
 		if inst != nil {
 			for _, c := range inst.Clusters {
 				c.StopAndWait()
@@ -321,7 +334,7 @@ func (p *Processor) updateAnnotations(service *v1.Service, inst *instance.Instan
 
 func (p *Processor) startServiceHandlingIfNeeded(svcCtx *servicecontext.Context, service *v1.Service,
 	inst *instance.Instance, wg *sync.WaitGroup) error {
-	if p.config.EnableServicesElection {
+	if kubevip.UsesServiceElection(p.config, service) {
 		return nil
 	}
 
@@ -346,8 +359,12 @@ func (p *Processor) serviceInstance(service *v1.Service) *instance.Instance {
 	return p.findServiceInstance(service)
 }
 
-func shouldAllowReconcileWithoutEndpoints(service *v1.Service) bool {
+// AllowsReconcileWithoutEndpoints reports whether a Service opted in to reconciliation without backends.
+func AllowsReconcileWithoutEndpoints(service *v1.Service) bool {
 	if service == nil || service.Spec.ExternalTrafficPolicy != v1.ServiceExternalTrafficPolicyTypeCluster {
+		return false
+	}
+	if service.Annotations[kubevip.BGPForwardingNode] == "true" {
 		return false
 	}
 

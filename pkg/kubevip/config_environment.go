@@ -11,8 +11,12 @@ import (
 	"strings"
 
 	"github.com/kube-vip/kube-vip/pkg/detector"
+	"github.com/kube-vip/kube-vip/pkg/utils"
 	"gopkg.in/yaml.v3"
 )
+
+// findIPAddress looks up the address of the bgp_routerinterface interface. Tests replace it.
+var findIPAddress = detector.FindIPAddress
 
 // ParseEnvironment - will popultate the configuration from environment variables
 func ParseEnvironment(c *Config) error {
@@ -321,6 +325,9 @@ func ParseEnvironment(c *Config) error {
 			return err
 		}
 		c.ArpBroadcastRate = i64
+	} else if c.ArpBroadcastRate == 0 {
+		// default to three seconds
+		c.ArpBroadcastRate = 3000
 	}
 
 	// Determine if VIP should be preserved on leadership loss
@@ -422,6 +429,12 @@ func ParseEnvironment(c *Config) error {
 	env = os.Getenv(dhcpMode)
 	if env != "" {
 		c.DHCPMode = env
+	} else if c.DHCPMode == "" {
+		if c.DNSMode != "first" {
+			c.DHCPMode = c.DNSMode
+		} else {
+			c.DHCPMode = strings.ToLower(utils.IPv4Family)
+		}
 	}
 
 	// DHCP backoff attempts
@@ -463,16 +476,6 @@ func ParseEnvironment(c *Config) error {
 			return err
 		}
 		c.BGPAttachIPToInterface = b
-	}
-
-	// BGP Router interface determines an interface that we can use to find an address for
-	env = os.Getenv(bgpRouterInterface)
-	if env != "" {
-		_, address, err := detector.FindIPAddress(env)
-		if err != nil {
-			return err
-		}
-		c.BGPConfig.RouterID = address
 	}
 
 	// RouterID
@@ -525,10 +528,14 @@ func ParseEnvironment(c *Config) error {
 		c.BGPConfig.MpbgpIPv4 = env
 	}
 
-	// MPBGP fixed IPv6
-	env = os.Getenv(mpbgpIPv6)
-	if env != "" {
-		c.BGPConfig.MpbgpIPv6 = env
+	// MPBGP fixed IPv6. Like the per-peer option in bgp_peers, the address may be enclosed in
+	// square brackets. An explicitly empty value clears a lower-priority file value.
+	if env, ok := os.LookupEnv(mpbgpIPv6); ok {
+		address, err := trimIPv6Brackets(env)
+		if err != nil {
+			return fmt.Errorf("%s: %w", mpbgpIPv6, err)
+		}
+		c.BGPConfig.MpbgpIPv6 = address
 	}
 
 	// BGP Peer mutlihop
@@ -585,6 +592,14 @@ func ParseEnvironment(c *Config) error {
 		c.BGPConfig.KeepaliveInterval = u64
 	}
 
+	// BGP communities, an explicitly empty value clears lower-priority sources
+	if env, ok := os.LookupEnv(bgpCommunities); ok {
+		c.BGPConfig.Communities = splitCommaSeparated(env)
+	}
+	if env, ok := os.LookupEnv(bgpLargeCommunities); ok {
+		c.BGPConfig.LargeCommunities = splitCommaSeparated(env)
+	}
+
 	// BGP health check options
 	env = os.Getenv(controlPlaneHealthCheckAddress)
 	if env != "" {
@@ -618,6 +633,22 @@ func ParseEnvironment(c *Config) error {
 	if env != "" {
 		c.ControlPlaneHealthCheck.CAPath = env
 	}
+	env = os.Getenv(controlPlaneHealthCheckClientCertPath)
+	if env != "" {
+		c.ControlPlaneHealthCheck.ClientCertPath = env
+	}
+	env = os.Getenv(controlPlaneHealthCheckClientKeyPath)
+	if env != "" {
+		c.ControlPlaneHealthCheck.ClientKeyPath = env
+	}
+	env = os.Getenv(controlPlaneHealthCheckGateVIP)
+	if env != "" {
+		b, err := strconv.ParseBool(env)
+		if err != nil {
+			return fmt.Errorf("parsing env var %s (value: %s): %w", controlPlaneHealthCheckGateVIP, env, err)
+		}
+		c.ControlPlaneHealthCheck.GateVIP = b
+	}
 
 	env = os.Getenv(zebraEnable)
 	if env != "" {
@@ -645,6 +676,25 @@ func ParseEnvironment(c *Config) error {
 	env = os.Getenv(zebraSoftwareName)
 	if env != "" {
 		c.BGPConfig.Zebra.SoftwareName = env
+	}
+
+	// BGP Monitoring Protocol stations, an explicitly empty value clears lower-priority sources
+	if env, ok := os.LookupEnv(bgpBMPServers); ok {
+		c.BGPConfig.BMP.Servers = nil
+		for server := range strings.SplitSeq(env, ",") {
+			if server = strings.TrimSpace(server); server != "" {
+				c.BGPConfig.BMP.Servers = append(c.BGPConfig.BMP.Servers, server)
+			}
+		}
+	}
+
+	env = os.Getenv(bgpBMPStatisticsTimeout)
+	if env != "" {
+		u64, err := strconv.ParseUint(env, 10, 16)
+		if err != nil {
+			return fmt.Errorf("parsing env var %s (value: %s): %w", bgpBMPStatisticsTimeout, env, err)
+		}
+		c.BGPConfig.BMP.StatisticsTimeout = uint16(u64)
 	}
 
 	// Enable the load-balancer
@@ -732,6 +782,15 @@ func ParseEnvironment(c *Config) error {
 			return err
 		}
 		c.EgressWithNftables = b
+	}
+
+	env = os.Getenv(egressVerificationInterval)
+	if env != "" {
+		seconds, err := strconv.ParseUint(env, 10, 32)
+		if err != nil {
+			return fmt.Errorf("%s must be an interval in seconds: %w", egressVerificationInterval, err)
+		}
+		c.EgressVerificationInterval = uint32(seconds)
 	}
 
 	env = os.Getenv(perServiceElectionOnDemand)
@@ -827,27 +886,43 @@ func ParseEnvironment(c *Config) error {
 
 	// Explicitly empty string variables clear lower-priority file values.
 	stringEnvironment := map[string]*string{
-		vipInterface: &c.Interface, vipServicesInterface: &c.ServicesInterface,
+		vipLogFormat:          &c.LogFormat,
+		vipLogTimestampFormat: &c.LogTimestampFormat,
+		vipInterface:          &c.Interface, vipServicesInterface: &c.ServicesInterface,
 		vipLeaseName: &c.LeaseName, nodeName: &c.NodeName, vipAddress: &c.VIP, address: &c.Address,
 		cpNamespace: &c.Namespace, kubernetesAddr: &c.KubernetesAddr, svcNamespace: &c.ServiceNamespace,
 		svcLeaseName: &c.ServicesLeaseName, lbClassName: &c.LoadBalancerClassName, vipSubnet: &c.VIPSubnet,
 		annotations: &c.Annotations, dnsMode: &c.DNSMode, dhcpMode: &c.DHCPMode,
 		bgpRouterID: &c.BGPConfig.RouterID, mpbgpNexthop: &c.BGPConfig.MpbgpNexthop,
-		mpbgpIPv4: &c.BGPConfig.MpbgpIPv4, mpbgpIPv6: &c.BGPConfig.MpbgpIPv6,
+		mpbgpIPv4:       &c.BGPConfig.MpbgpIPv4,
 		bgpPeerPassword: &c.BGPPeerConfig.Password, bgpSourceIF: &c.BGPConfig.SourceIF,
 		bgpSourceIP: &c.BGPConfig.SourceIP, controlPlaneHealthCheckAddress: &c.ControlPlaneHealthCheck.Address,
-		controlPlaneHealthCheckCAPath: &c.ControlPlaneHealthCheck.CAPath, zebraURL: &c.BGPConfig.Zebra.URL,
+		controlPlaneHealthCheckCAPath:         &c.ControlPlaneHealthCheck.CAPath,
+		controlPlaneHealthCheckClientCertPath: &c.ControlPlaneHealthCheck.ClientCertPath,
+		controlPlaneHealthCheckClientKeyPath:  &c.ControlPlaneHealthCheck.ClientKeyPath, zebraURL: &c.BGPConfig.Zebra.URL,
 		zebraSoftwareName: &c.BGPConfig.Zebra.SoftwareName, lbForwardingMethod: &c.LoadBalancerForwardingMethod,
 		prometheusServer: &c.PrometheusHTTPServer, egressPodCidr: &c.EgressPodCidr,
 		egressServiceCidr: &c.EgressServiceCidr, k8sConfigFile: &c.K8sConfigFile,
 		mirrorDestInterface: &c.MirrorDestInterface, iptablesBackend: &c.IptablesBackend,
-		configFile: &c.ConfigFile, debounceTime: &c.DebounceTime,
+		configFile: &c.ConfigFile, debounceTime: &c.DebounceTime, bgpBMPPolicy: &c.BGPConfig.BMP.Policy,
 	}
 	for name, destination := range stringEnvironment {
 		if value, ok := os.LookupEnv(name); ok {
 			*destination = value
 		}
 	}
+
+	// BGP Router interface determines an interface that we can use to find an address for.
+	// It is only used when no router ID is set, and comes after the loop above because
+	// generated manifests carry an empty bgp_routerid unless --bgpRouterID is given.
+	if env := os.Getenv(bgpRouterInterface); env != "" && c.BGPConfig.RouterID == "" {
+		_, address, err := findIPAddress(env)
+		if err != nil {
+			return err
+		}
+		c.BGPConfig.RouterID = address
+	}
+
 	if value, ok := os.LookupEnv(instanceName); ok && value != "" {
 		c.InstanceName = value
 	} else if value, ok := os.LookupEnv(strings.ToUpper(instanceName)); ok {
@@ -855,6 +930,18 @@ func ParseEnvironment(c *Config) error {
 	}
 
 	return nil
+}
+
+// splitCommaSeparated returns the non-empty, whitespace-trimmed elements of a
+// comma-separated list, or nil when there are none.
+func splitCommaSeparated(value string) []string {
+	var elements []string
+	for element := range strings.SplitSeq(value, ",") {
+		if element = strings.TrimSpace(element); element != "" {
+			elements = append(elements, element)
+		}
+	}
+	return elements
 }
 
 // LoadConfigFromFile loads runtime configuration from a JSON or YAML file.
@@ -892,9 +979,25 @@ func MergeConfigFromFile(config *Config, configFilePath string) error {
 		return fmt.Errorf("failed to parse %s config file %s: %w", format, configFilePath, err)
 	}
 
+	if err := trimMpbgpIPv6Brackets(config); err != nil {
+		return fmt.Errorf("invalid config file %s: %w", configFilePath, err)
+	}
+
+	if err := setBFDFileDefaults(config, data); err != nil {
+		return fmt.Errorf("failed to parse BFD settings in config file %s: %w", configFilePath, err)
+	}
+
 	// Runtime BGP consumes BGPConfig.Peers. BGPPeerConfig is retained for CLI
-	// and environment compatibility and normalized when supplied by a file.
-	if config.BGPPeerConfig.Address != "" {
+	// and environment compatibility and normalized only when supplied by the
+	// file; a peer from flags (e.g. --peerAddress with the default --peerAS)
+	// must survive untouched.
+	var filePeer struct {
+		BGPPeerConfig *BGPPeer `yaml:"bgpPeerConfig"`
+	}
+	if err := yaml.Unmarshal(data, &filePeer); err != nil {
+		return fmt.Errorf("failed to parse bgpPeerConfig in config file %s: %w", configFilePath, err)
+	}
+	if filePeer.BGPPeerConfig != nil && config.BGPPeerConfig.Address != "" {
 		config.BGPConfig.Peers = append(config.BGPConfig.Peers, config.BGPPeerConfig)
 		config.BGPPeerConfig = BGPPeer{}
 	}

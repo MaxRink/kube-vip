@@ -4,6 +4,10 @@ package kubevip
 type Config struct {
 	// Logging, settings
 	Logging int32 `yaml:"logging"`
+	// LogFormat selects text (the default) or JSON log output.
+	LogFormat string `yaml:"logFormat"`
+	// LogTimestampFormat selects RFC3339 (the default) or Unix milliseconds in JSON logs.
+	LogTimestampFormat string `yaml:"logTimestampFormat"`
 
 	// EnableARP, will use ARP to advertise the VIP address
 	EnableARP bool `yaml:"enableARP"`
@@ -136,7 +140,7 @@ type Config struct {
 	// Routing Table Type, what sort of route should be added to the routing table
 	RoutingTableType int `yaml:"routingTableType"`
 
-	// Routing Protocol, value that will be used as protocol when creating rutes
+	// Routing Protocol, value that will be used as protocol when creating routes
 	RoutingProtocol int `yaml:"routingProtocol"`
 
 	// Clean routing table of redundant routes on start
@@ -150,8 +154,8 @@ type Config struct {
 	BGPPeerConfig BGPPeer   `yaml:"bgpPeerConfig"`
 	BGPPeers      []string  `yaml:"-"`
 
-	// ControlPlaneHealthCheck configures HTTP polling of the control plane when using BGP without
-	// leader election. If the health check fails, the BGP route will be withdrawn.
+	// ControlPlaneHealthCheck configures HTTP polling of the control plane.
+	// Failed checks trigger BGP route withdrawal or ARP leadership loss.
 	ControlPlaneHealthCheck HealthCheck `yaml:"controlPlaneHealthCheck,omitempty"`
 
 	// LoadBalancers are the various services we can load balance over
@@ -183,6 +187,10 @@ type Config struct {
 	// EgressWithNftables, this will use the iptables-nftables OVER iptables
 	EgressWithNftables bool `yaml:"egressWithNftables"`
 
+	// EgressVerificationInterval is the interval in seconds between native SNAT rule checks.
+	// Zero uses DefaultEgressVerificationInterval.
+	EgressVerificationInterval uint32 `yaml:"egressVerificationInterval,omitempty"`
+
 	// ServicesLeaseName, this will set the lease name for services leader in arp mode
 	ServicesLeaseName string `yaml:"servicesLeaseName"`
 
@@ -190,7 +198,7 @@ type Config struct {
 	K8sConfigFile string `yaml:"k8sConfigFile"`
 
 	// DNSMode, this will set the mode DSN lookup will be performed (first, ipv4, ipv6, dual)
-	DNSMode string `yaml:"dnsDualStackMode"`
+	DNSMode string `json:"dnsDualStackMode" yaml:"dnsDualStackMode"`
 
 	// IsDualStack reports if service is DualStack.
 	IsDualStack bool `yaml:"-"`
@@ -200,7 +208,7 @@ type Config struct {
 
 	// DNSMode, this will set the mode DHCP lookup will be performed for DDNS (ipv4, ipv6, dual). By default will be the same as DNSMode.
 	// If DNSMode is 'first', IPv4 will be used.
-	DHCPMode string `yaml:"dhcpDualStackMode"`
+	DHCPMode string `json:"dhcpDualStackMode" yaml:"dhcpDualStackMode"`
 
 	// DisableServiceUpdates, if true, kube-vip will only advertise service, but it will not update service's Status.LoadBalancer.Ingress slice
 	DisableServiceUpdates bool `yaml:"disableServiceUpdates"`
@@ -273,21 +281,34 @@ type Etcd struct {
 	Endpoints      []string `yaml:"endpoints"`
 }
 
-// HealthCheck defines HTTP health-check settings for control-plane polling when using BGP
-// without leader election.
+const (
+	DefaultControlPlaneHealthCheckPeriodSeconds    = 5
+	DefaultControlPlaneHealthCheckFailureThreshold = 3
+)
+
+// HealthCheck defines HTTP health-check settings for control-plane polling.
 type HealthCheck struct {
-	// Address is the URL to poll to check the health of the control-plane. If the health
-	// check fails, the BGP route will be withdrawn.
+	// Address is the URL to poll to check the health of the control plane.
 	Address string `yaml:"address"`
 	// PeriodSeconds is the interval in seconds between health checks.
 	PeriodSeconds int `yaml:"periodSeconds"`
 	// TimeoutSeconds is the timeout per health check request. If a request takes longer
 	// than this timeout, the health check is considered failed.
 	TimeoutSeconds int `yaml:"timeoutSeconds"`
-	// FailureThreshold is the number of consecutive failures before route withdrawal.
+	// FailureThreshold is the number of consecutive failures before
+	// BGP route withdrawal or ARP leadership loss.
 	FailureThreshold int `yaml:"failureThreshold"`
 	// CAPath is the CA certificate path used for TLS verification when Address is an HTTPS URL.
 	CAPath string `yaml:"caPath"`
+	// ClientCertPath is an optional PEM-encoded client certificate used to authenticate HTTPS health checks.
+	ClientCertPath string `yaml:"clientCertPath"`
+	// ClientKeyPath is the PEM-encoded private key paired with ClientCertPath.
+	ClientKeyPath string `yaml:"clientKeyPath"`
+	// GateVIP adds the VIP to the interface only while the health check passes, instead of at
+	// startup. Only supported with BGP, an IP address VIP and without leader election. Address
+	// must reach the local control plane without going through the VIP (for example
+	// https://localhost:6443/livez).
+	GateVIP bool `yaml:"gateVIP"`
 }
 
 // LoadBalancer contains the configuration of a load balancing instance

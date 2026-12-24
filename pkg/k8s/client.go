@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -87,29 +88,36 @@ func findAddressFromRemoteCert(address string) ([]net.IP, error) {
 	// Grab the certificactes
 	certs := conn.ConnectionState().PeerCertificates
 	if len(certs) > 1 {
-		return nil, fmt.Errorf("[k8s client] not designed to recive multiple certs from API server")
+		return nil, fmt.Errorf("[k8s client] not designed to receive multiple certs from API server")
 	}
 
 	return certs[0].IPAddresses, nil
 }
 
 func FindWorkingKubernetesAddress(configPath string, inCluster bool) (*rest.Config, error) {
+	return findWorkingKubernetesAddress("127.0.0.1:6443", configPath, inCluster)
+}
+
+func findWorkingKubernetesAddress(localAddress, configPath string, inCluster bool) (*rest.Config, error) {
 	// check with loopback, and retrieve its certificate
-	ips, err := findAddressFromRemoteCert("127.0.0.1:6443")
+	ips, err := findAddressFromRemoteCert(localAddress)
 	if err != nil {
 		return nil, err
 	}
+	var errs error
 	for x := range ips {
 		log.Debug("[k8s client] testing", "address", ips[x].String())
 		c, err := NewRestConfig(configPath, inCluster, net.JoinHostPort(ips[x].String(), "6443"))
 		if err != nil {
-			log.Error("failed to create k8s REST config", "err", err)
+			errs = errors.Join(errs, err)
+			continue
 		}
 
 		c.Timeout = 2 * time.Second
 		k, err := NewClientset(c)
 		if err != nil {
-			log.Error("failed to create k8s clientset", "err", err)
+			errs = errors.Join(errs, err)
+			continue
 		}
 
 		_, err = k.DiscoveryClient.ServerVersion()
@@ -118,6 +126,10 @@ func FindWorkingKubernetesAddress(configPath string, inCluster bool) (*rest.Conf
 			c.Timeout = defaultTimeout
 			return c, nil
 		}
+		errs = errors.Join(errs, err)
 	}
-	return nil, fmt.Errorf("unable to find a working address for the local API server [%v]", err)
+	if errs == nil {
+		errs = fmt.Errorf("no IP addresses in the certificate of %s", localAddress)
+	}
+	return nil, fmt.Errorf("unable to find a working address for the local API server: %w", errs)
 }

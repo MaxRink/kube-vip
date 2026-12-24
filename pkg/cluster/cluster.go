@@ -57,7 +57,7 @@ func InitCluster(c *kubevip.Config, disableVIP bool, intfMgr *networkinterface.M
 	if c.ControlPlaneHealthCheck.Address != "" {
 		healthCheckHTTPClient, err = newHealthCheckHTTPClient(c)
 		if err != nil {
-			return nil, fmt.Errorf("initializing BGP health check client: %w", err)
+			return nil, fmt.Errorf("initializing control-plane health check client: %w", err)
 		}
 	}
 
@@ -241,6 +241,22 @@ func newHealthCheckHTTPClient(c *kubevip.Config) (*http.Client, error) {
 		tlsConfig.RootCAs = rootCAs
 		transport.TLSClientConfig = tlsConfig
 	}
+	if c.ControlPlaneHealthCheck.ClientCertPath != "" {
+		clientCert, err := tls.LoadX509KeyPair(
+			c.ControlPlaneHealthCheck.ClientCertPath,
+			c.ControlPlaneHealthCheck.ClientKeyPath,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("loading health check client certificate %q: %w", c.ControlPlaneHealthCheck.ClientCertPath, err)
+		}
+
+		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+		if transport.TLSClientConfig != nil {
+			tlsConfig = transport.TLSClientConfig.Clone()
+		}
+		tlsConfig.Certificates = []tls.Certificate{clientCert}
+		transport.TLSClientConfig = tlsConfig
+	}
 
 	return &http.Client{
 		Timeout:   time.Duration(c.ControlPlaneHealthCheck.TimeoutSeconds) * time.Second,
@@ -262,6 +278,10 @@ func (cluster *Cluster) cleanupVIPs(c *kubevip.Config) {
 // drained. layer2Update already removed this instance's own claim by then, so
 // any remaining claim belongs to another service sharing the VIP.
 func (cluster *Cluster) cleanupServiceVIPs(c *kubevip.Config, done chan struct{}) {
+	if c.EnableWireguard {
+		// Only the tunnel manager owns WireGuard VIP addresses.
+		return
+	}
 	for i := range cluster.Network {
 		if cluster.preserveServiceVIP(done, cluster.Network[i].IP()) {
 			continue

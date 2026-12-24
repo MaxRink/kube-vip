@@ -3,8 +3,11 @@ package cluster
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
+	"time"
 
+	"github.com/kube-vip/kube-vip/pkg/backend"
 	"github.com/kube-vip/kube-vip/pkg/bgp"
 	"github.com/kube-vip/kube-vip/pkg/election"
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
@@ -79,12 +82,18 @@ func (cluster *Cluster) StartCluster(ctx context.Context, c *kubevip.Config,
 				cluster.OnStartedLeading(leaderCtx, c, em, bgpServer, killFunc)
 			})
 
+			if c.EnableARP && c.EnableControlPlane && c.ControlPlaneHealthCheck.Address != "" {
+				leaderWG.Go(func() {
+					cluster.arpHealthCheckLoop(leaderCtx, c, cancelElection)
+				})
+			}
+
 			log.Debug("cluster waiting for shared election to finish", "lease", leaseName)
 			participation.Session.WaitForEnd(electionCtx)
 			cancelLeader()
 			leaderWG.Wait()
 
-			cluster.OnStoppedLeading(c, bgpServer)
+			cluster.OnStoppedLeading(ctx, c, bgpServer)
 
 			return nil
 		}
@@ -104,13 +113,22 @@ func (cluster *Cluster) StartCluster(ctx context.Context, c *kubevip.Config,
 			if !electionSession.Started() {
 				return
 			}
+			if c.EnableARP && c.EnableControlPlane && c.ControlPlaneHealthCheck.Address != "" {
+				leaderWG := sync.WaitGroup{}
+				defer leaderWG.Wait()
+
+				leaderWG.Go(func() {
+					cluster.arpHealthCheckLoop(ctx, c, cancelElection)
+				})
+			}
+
 			cluster.OnStartedLeading(ctx, c, em, bgpServer, killFunc)
 		},
 		OnStoppedLeading: func() {
 			if !electionSession.IsCurrent() {
 				return
 			}
-			cluster.OnStoppedLeading(c, bgpServer)
+			cluster.OnStoppedLeading(ctx, c, bgpServer)
 		},
 		OnNewLeader: func(identity string) {
 			cluster.OnNewLeader(identity, c)
@@ -123,6 +141,75 @@ func (cluster *Cluster) StartCluster(ctx context.Context, c *kubevip.Config,
 	}
 
 	return nil
+}
+
+func (cluster *Cluster) arpHealthCheckLoop(ctx context.Context, c *kubevip.Config, onFailure func()) {
+	periodSeconds := c.ControlPlaneHealthCheck.PeriodSeconds
+	if periodSeconds <= 0 {
+		log.Warn("Invalid ARP health check period, using default", "configuredPeriod", periodSeconds,
+			"default", kubevip.DefaultControlPlaneHealthCheckPeriodSeconds)
+		periodSeconds = kubevip.DefaultControlPlaneHealthCheckPeriodSeconds
+	}
+
+	threshold := c.ControlPlaneHealthCheck.FailureThreshold
+	if threshold <= 0 {
+		log.Warn("Invalid ARP health check failure threshold, using default", "configuredThreshold", threshold,
+			"default", kubevip.DefaultControlPlaneHealthCheckFailureThreshold)
+		threshold = kubevip.DefaultControlPlaneHealthCheckFailureThreshold
+	}
+	period := time.Duration(periodSeconds) * time.Second
+
+	probe, err := backend.New(&backend.Config{
+		Type:    backend.HTTP,
+		Address: c.ControlPlaneHealthCheck.Address,
+		Client:  cluster.healthCheckHTTPClient,
+	})
+	if err != nil {
+		log.Error("Failed to create ARP health check probe", "err", err)
+		if ctx.Err() == nil {
+			onFailure()
+		}
+		return
+	}
+
+	log.Info("Starting ARP health check",
+		"address", c.ControlPlaneHealthCheck.Address,
+		"period", period,
+		"timeout", cluster.healthCheckHTTPClient.Timeout,
+		"threshold", threshold,
+	)
+
+	consecutiveFailures := 0
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		healthy, err := probe.Check(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if healthy {
+			consecutiveFailures = 0
+		} else {
+			consecutiveFailures++
+			log.Warn("ARP control-plane health check failed", "consecutive", consecutiveFailures, "threshold", threshold, "err", err)
+
+			if consecutiveFailures >= threshold {
+				log.Warn("ARP control-plane health check threshold reached, relinquishing leadership")
+				onFailure()
+				return
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func ControlPlaneElectionVIPs(config *kubevip.Config) []string {
@@ -149,19 +236,23 @@ func (cluster *Cluster) OnStartedLeading(ctx context.Context, c *kubevip.Config,
 	}
 }
 
-func (cluster *Cluster) OnStoppedLeading(c *kubevip.Config, bgpServer *bgp.Server) {
-	// we can do cleanup here
+// OnStoppedLeading releases the VIP before touching the node label, so an
+// unreachable API server cannot keep the VIP on this node. Once ctx is done
+// kube-vip is exiting and the manager removes the label in its final cleanup.
+func (cluster *Cluster) OnStoppedLeading(ctx context.Context, c *kubevip.Config, bgpServer *bgp.Server) {
 	log.Info("This node is becoming a follower within the cluster")
 
+	cluster.cleanupVIPs(c)
+
 	if cluster.labelAdded {
-		labels := generateLabelsFromConfig(c.Address, kubevip.HasIP)
-		if err := cluster.nodeLabelMgr.RemoveLabel(labels); err != nil {
-			log.Error("error removing label from node", "err", err)
+		if ctx.Err() == nil {
+			labels := generateLabelsFromConfig(c.Address, kubevip.HasIP)
+			if err := cluster.nodeLabelMgr.RemoveLabel(labels); err != nil {
+				log.Error("error removing label from node", "err", err)
+			}
 		}
 		cluster.labelAdded = false
 	}
-
-	cluster.cleanupVIPs(c)
 
 	log.Error("lost leadership, restarting kube-vip")
 }
@@ -171,8 +262,17 @@ func (cluster *Cluster) OnNewLeader(identity string, c *kubevip.Config) {
 	log.Info("New leader", "leader", identity)
 }
 
+// generateLabelsFromConfig generates the node label for the control plane address(es).
+// A dual-stack configuration holds a comma-separated list of addresses, so each address
+// is sanitized separately and joined with "_" to produce a valid label value.
 func generateLabelsFromConfig(addr, labelKey string) map[string]string {
+	addresses := vip.Split(addr)
+	sanitized := make([]string, len(addresses))
+	for i, a := range addresses {
+		sanitized[i] = utils.SanitizeIPForLabel(a)
+	}
+
 	return map[string]string{
-		labelKey: utils.SanitizeIPForLabel(addr),
+		labelKey: strings.Join(sanitized, "_"),
 	}
 }

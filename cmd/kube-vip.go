@@ -76,7 +76,10 @@ func init() {
 	kubeVipCmd.PersistentFlags().BoolVar(&initConfig.EnableRoutingTable, "table", false, "Enable Routing Table for services VIPs")
 	kubeVipCmd.PersistentFlags().BoolVar(&initConfig.PreserveVIPOnLeadershipLoss, "preserveVipOnLeadershipLoss", false, "Preserve ARP VIP addresses on interface when leadership is lost (default: false for backward compatibility)")
 	kubeVipCmd.PersistentFlags().BoolVar(&initConfig.LoseLeadership, "loseLeadership", false, "Lose leadership when VIP interface goes down")
+	kubeVipCmd.PersistentFlags().IntVar(&initConfig.LoseLeadershipTimeoutSeconds, "loseLeadershipTimeoutSeconds", 30, "Timeout before re-electing a leader when the VIP interface is down")
+	// Keep accepting the original, misspelled flag name so existing command lines continue to work
 	kubeVipCmd.PersistentFlags().IntVar(&initConfig.LoseLeadershipTimeoutSeconds, "loseLeadershiptTimeoutSeconds", 30, "Timeout before re-electing a leader when the VIP interface is down")
+	_ = kubeVipCmd.PersistentFlags().MarkDeprecated("loseLeadershiptTimeoutSeconds", "use --loseLeadershipTimeoutSeconds instead")
 
 	// LoadBalancer flags
 	kubeVipCmd.PersistentFlags().BoolVar(&initConfig.EnableLoadBalancer, "enableLoadBalancer", false, "enable loadbalancing on the VIP with IPVS")
@@ -102,6 +105,8 @@ func init() {
 	kubeVipCmd.PersistentFlags().Uint32Var(&initConfig.BGPConfig.AS, "localAS", 65000, "The local AS number for the bgp server")
 	kubeVipCmd.PersistentFlags().Uint64Var(&initConfig.BGPConfig.HoldTime, "bgpHoldTimer", 30, "The hold timer for all bgp peers (it defines the time a session is held)")
 	kubeVipCmd.PersistentFlags().Uint64Var(&initConfig.BGPConfig.KeepaliveInterval, "bgpKeepAliveInterval", 10, "The keepalive interval for all bgp peers (it defines the heartbeat of keepalive messages)")
+	kubeVipCmd.PersistentFlags().StringSliceVar(&initConfig.BGPConfig.Communities, "bgpCommunities", []string{}, "Comma separated BGP communities attached to all advertised routes, format: <0-65535>:<0-65535> or a well-known community name such as no-export")
+	kubeVipCmd.PersistentFlags().StringSliceVar(&initConfig.BGPConfig.LargeCommunities, "bgpLargeCommunities", []string{}, "Comma separated BGP large communities attached to all advertised routes, format: <0-4294967295>:<0-4294967295>:<0-4294967295>")
 	kubeVipCmd.PersistentFlags().StringVar(&initConfig.BGPPeerConfig.Address, "peerAddress", "", "The address of a BGP peer")
 	kubeVipCmd.PersistentFlags().Uint32Var(&initConfig.BGPPeerConfig.AS, "peerAS", 65000, "The AS number for a BGP peer")
 	kubeVipCmd.PersistentFlags().StringVar(&initConfig.BGPPeerConfig.Password, "peerPass", "", "The md5 password for a BGP peer")
@@ -113,17 +118,25 @@ func init() {
 	kubeVipCmd.PersistentFlags().StringVar(&initConfig.BGPConfig.Zebra.URL, "zebraUrl", "unix:/var/run/frr/zserv.api", "Path to the unix domain socket for connecting to Zebra daemon")
 	kubeVipCmd.PersistentFlags().Uint32Var(&initConfig.BGPConfig.Zebra.Version, "zebraVersion", 6, "Zebra API Version")
 	kubeVipCmd.PersistentFlags().StringVar(&initConfig.BGPConfig.Zebra.SoftwareName, "zebraSoftwareName", "frr8.3", "Software Name for Zebra")
-	kubeVipCmd.PersistentFlags().StringVar(&initConfig.ControlPlaneHealthCheck.Address, "controlPlaneHealthCheckAddress", "", "URL to poll for the control-plane health check when using BGP without leader election")
-	kubeVipCmd.PersistentFlags().IntVar(&initConfig.ControlPlaneHealthCheck.PeriodSeconds, "controlPlaneHealthCheckPeriodSeconds", 5, "Seconds between control-plane health checks")
+	kubeVipCmd.PersistentFlags().StringSliceVar(&initConfig.BGPConfig.BMP.Servers, "bgpBmpServers", []string{}, "Comma separated BGP Monitoring Protocol (BMP) stations to report BGP peers and routes to, format: <IPv4 address>[:<port>] or [<IPv6 address>][:<port>] (default port 11019)")
+	kubeVipCmd.PersistentFlags().StringVar(&initConfig.BGPConfig.BMP.Policy, "bgpBmpPolicy", kubevip.BMPPolicyLocalRIB, "BMP route monitoring policy: pre-policy, post-policy, local-rib (the routes kube-vip advertises) or all")
+	kubeVipCmd.PersistentFlags().Uint16Var(&initConfig.BGPConfig.BMP.StatisticsTimeout, "bgpBmpStatisticsTimeout", 0, "Interval in seconds between BMP Statistics Reports, between 15 and 65535 (0 disables them)")
+	kubeVipCmd.PersistentFlags().StringVar(&initConfig.ControlPlaneHealthCheck.Address, "controlPlaneHealthCheckAddress", "", "URL to poll for the control-plane health check")
+	kubeVipCmd.PersistentFlags().IntVar(&initConfig.ControlPlaneHealthCheck.PeriodSeconds, "controlPlaneHealthCheckPeriodSeconds", kubevip.DefaultControlPlaneHealthCheckPeriodSeconds, "Seconds between control-plane health checks")
 	kubeVipCmd.PersistentFlags().IntVar(&initConfig.ControlPlaneHealthCheck.TimeoutSeconds, "controlPlaneHealthCheckTimeoutSeconds", 3, "Timeout for each control-plane health check request")
-	kubeVipCmd.PersistentFlags().IntVar(&initConfig.ControlPlaneHealthCheck.FailureThreshold, "controlPlaneHealthCheckFailureThreshold", 3, "Consecutive control-plane health check failures before withdrawing the BGP route")
+	kubeVipCmd.PersistentFlags().IntVar(&initConfig.ControlPlaneHealthCheck.FailureThreshold, "controlPlaneHealthCheckFailureThreshold", kubevip.DefaultControlPlaneHealthCheckFailureThreshold, "Consecutive control-plane health check failures before withdrawing the BGP route or relinquishing ARP leadership")
 	kubeVipCmd.PersistentFlags().StringVar(&initConfig.ControlPlaneHealthCheck.CAPath, "controlPlaneHealthCheckCAPath", "", "Path to CA certificate for TLS verification when the control-plane health check URL is HTTPS")
+	kubeVipCmd.PersistentFlags().StringVar(&initConfig.ControlPlaneHealthCheck.ClientCertPath, "controlPlaneHealthCheckClientCertPath", "", "Path to client certificate for HTTPS control-plane health check authentication")
+	kubeVipCmd.PersistentFlags().StringVar(&initConfig.ControlPlaneHealthCheck.ClientKeyPath, "controlPlaneHealthCheckClientKeyPath", "", "Path to client private key for HTTPS control-plane health check authentication")
+	kubeVipCmd.PersistentFlags().BoolVar(&initConfig.ControlPlaneHealthCheck.GateVIP, "controlPlaneHealthCheckGateVIP", false, "Add the VIP to the interface only while the control-plane health check passes (BGP without leader election). The health check address must not point at the VIP")
 
 	// Namespace for kube-vip
 	kubeVipCmd.PersistentFlags().StringVarP(&initConfig.Namespace, "namespace", "n", "kube-system", "The namespace for the configmap defined within the cluster")
 
 	// Manage logging
 	kubeVipCmd.PersistentFlags().Int32Var(&initConfig.Logging, "log", 0, "Set the level of logging")
+	kubeVipCmd.PersistentFlags().StringVar(&initConfig.LogFormat, "logFormat", "text", "Log output format (text or json)")
+	kubeVipCmd.PersistentFlags().StringVar(&initConfig.LogTimestampFormat, "logTimestampFormat", "rfc3339", "JSON log timestamp format (rfc3339 or unix-ms; ignored for text logs)")
 
 	// Service flags
 	kubeVipService.Flags().StringVarP(&configMap, "configMap", "c", "plndr", "The configuration map defined within the cluster")
@@ -180,6 +193,8 @@ func init() {
 	kubeVipCmd.PersistentFlags().StringVar(&initConfig.InstanceName, "instanceName", "", "Unique name for this kube-vip instance (currently used to isolate nftables egress tables)")
 
 	kubeVipCmd.PersistentFlags().BoolVar(&initConfig.EgressWithNftables, "egressWithNftables", true, "Use nftables-based egress implementation")
+	kubeVipCmd.PersistentFlags().Uint32Var(&initConfig.EgressVerificationInterval, "egressVerificationInterval",
+		kubevip.DefaultEgressVerificationInterval, "Interval in seconds between native egress SNAT rule checks (0 uses the default)")
 
 	kubeVipCmd.PersistentFlags().BoolVar(&initConfig.PerServiceElectionOnDemand, "perServiceElectionOnDemand", false, "Allow kube-vip to use per-service election for annotated services")
 
@@ -234,6 +249,7 @@ var kubeVipService = &cobra.Command{
 		if err := loadRuntimeConfig(cmd); err != nil {
 			return err
 		}
+		configureLogging(&initConfig)
 		var err error
 		if err := initConfig.Validate(); err != nil {
 			return fmt.Errorf("validating configuration: %w", err)
@@ -243,9 +259,6 @@ var kubeVipService = &cobra.Command{
 		if initConfig.RoutingProtocol == unix.RTN_UNSPEC {
 			initConfig.RoutingProtocol = unix.RTN_UNICAST
 		}
-
-		// Set the logging level for all subsequent functions
-		log.SetLogLoggerLevel(log.Level(initConfig.Logging))
 
 		if err := initConfig.CheckInterface(); err != nil {
 			return fmt.Errorf("checking interface: %w", err)
@@ -300,6 +313,7 @@ var kubeVipManager = &cobra.Command{
 		if err := loadRuntimeConfig(cmd); err != nil {
 			return err
 		}
+		configureLogging(&initConfig)
 		var err error
 		if err := initConfig.Validate(); err != nil {
 			return fmt.Errorf("validating configuration: %w", err)
@@ -309,9 +323,6 @@ var kubeVipManager = &cobra.Command{
 		if initConfig.RoutingProtocol == unix.RTN_UNSPEC {
 			initConfig.RoutingProtocol = unix.RTN_UNICAST
 		}
-
-		// Set the logging level for all subsequent functions
-		log.SetLogLoggerLevel(log.Level(initConfig.Logging))
 
 		// Legacy vip_address requires vip_subnet for control-plane ARP, BGP, and Routing Table modes.
 		if initConfig.EnableControlPlane &&
@@ -513,6 +524,11 @@ func loadRuntimeConfig(cmd *cobra.Command) error {
 		configPath = value
 	}
 	if configPath != "" {
+		if _, flagSet := changed["dhcpMode"]; !flagSet {
+			if _, envSet := os.LookupEnv("vip_dhcp_mode"); !envSet {
+				initConfig.DHCPMode = ""
+			}
+		}
 		if err := kubevip.MergeConfigFromFile(&initConfig, configPath); err != nil {
 			return fmt.Errorf("loading config file: %w", err)
 		}

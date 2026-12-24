@@ -2,11 +2,13 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -85,8 +87,11 @@ type Manager struct {
 	leaseMgr *lease.Manager
 
 	// Will handle routes
-	routeMgr   *route.Manager
-	modeWorker func() worker.Worker
+	routeMgr *route.Manager
+
+	modeWorker   func() worker.Worker
+	discoverUPNP func(context.Context) []upnp.ConnectionClient
+	refreshUPNP  func(context.Context)
 }
 
 // New will create a new managing object
@@ -276,6 +281,9 @@ func New(ctx context.Context, configMap string, config *kubevip.Config) (*Manage
 		electionMgr:      electionMgr,
 		leaseMgr:         leaseMgr,
 		routeMgr:         routeMgr,
+
+		discoverUPNP: upnp.GetConnectionClients,
+		refreshUPNP:  svcProcessor.RefreshUPNPForwards,
 	}, nil
 }
 
@@ -290,43 +298,29 @@ func (sm *Manager) Start(ctx context.Context) error {
 			return fmt.Errorf("healthcheck port is using a port that is less than 1024 [%d]", sm.config.HealthCheckPort)
 		}
 		server := newHealthServer(sm.config.HealthCheckPort)
+		// Stop the server when Start returns, not only on parent cancellation:
+		// a lost leadership ends the mode without cancelling ctx, and a server
+		// left running would block wg.Wait and keep /healthz answering OK.
+		healthCtx, stopHealth := context.WithCancel(ctx)
+		defer stopHealth()
 		wg.Go(func() {
 			err := server.ListenAndServe()
-			if err != nil {
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Error("healthcheck", "unable to start", err)
+			}
+		})
+		wg.Go(func() {
+			<-healthCtx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := server.Shutdown(shutdownCtx); err != nil {
+				log.Error("healthcheck", "unable to shut down", err)
 			}
 		})
 	}
 
 	// on exit, clean up the node labels
-	defer func() {
-		if err := sm.nodeLabelManager.CleanUpLabels(10 * time.Second); err != nil {
-			log.Error("CleanUpNodeLabels", "unable to cleanup node labels", err)
-		}
-	}()
-
-	if sm.config.EnableARP || sm.config.EnableWireguard {
-		if sm.config.EnableUPNP {
-			clients := upnp.GetConnectionClients(ctx)
-			if len(clients) == 0 {
-				log.Error("Error Enabling UPNP. No Clients found")
-				// Set the struct to false so nothing should use it in future
-				sm.config.EnableUPNP = false
-			} else {
-				for _, c := range clients {
-					ip, err := c.GetExternalIPAddress()
-					if err != nil {
-						log.Error("unable to find IGD2 Gateway address", "err", err)
-					}
-					log.Info("Found UPNP IGD2 Gateway address", "ip", ip)
-				}
-			}
-			// TODO: It would be nice to run the UPNP refresh only on the leader.
-			wg.Go(func() {
-				sm.svcProcessor.RefreshUPNPForwards(ctx)
-			})
-		}
-	}
+	defer sm.cleanupNodeLabels()
 
 	return sm.startMode(ctx)
 }
@@ -352,7 +346,7 @@ func (sm *Manager) startMode(ctx context.Context) error {
 
 	w := worker.New(sm.arpMgr, sm.intfMgr, sm.config, &sm.closing, sm.Kill,
 		sm.svcProcessor, &sm.mutex, sm.clientSet, sm.bgpServer, sm.electionMgr,
-		sm.leaseMgr, sm.routeMgr, sm.nodeLabelManager)
+		sm.leaseMgr, sm.routeMgr, sm.svcProcessor.ControlPlaneNodeLabeler())
 	if sm.modeWorker != nil {
 		w = sm.modeWorker()
 	}
@@ -360,7 +354,15 @@ func (sm *Manager) startMode(ctx context.Context) error {
 	// use a Go context so we can tell the leaderelection code when we
 	// want to step down
 	wg := sync.WaitGroup{}
-	modeCtx, cancel := context.WithCancel(ctx)
+	modeCtx, cancelMode := context.WithCancel(ctx)
+	// Service teardown must not wait on node label API calls once kube-vip
+	// exits, so the processor learns about the shutdown before cancellation.
+	cancel := func() {
+		sm.svcProcessor.BeginShutdown()
+		cancelMode()
+	}
+	stopShutdownHook := context.AfterFunc(modeCtx, sm.svcProcessor.BeginShutdown)
+	defer stopShutdownHook()
 	defer func() {
 		cancel()
 		wg.Wait()
@@ -386,6 +388,38 @@ func (sm *Manager) startMode(ctx context.Context) error {
 	// Shutdown function that will wait on this signal, unless we call it ourselves
 	wg.Go(func() {
 		sm.waitForShutdown(modeCtx, cancel, cpCluster)
+	})
+
+	if sm.config.EnableUPNP && (sm.config.EnableARP || sm.config.EnableWireguard) {
+		clients := sm.discoverUPNP(modeCtx)
+		if modeCtx.Err() != nil {
+			return nil
+		}
+		if len(clients) == 0 {
+			log.Error("Error Enabling UPNP. No Clients found")
+			sm.mutex.Lock()
+			sm.config.EnableUPNP = false
+			sm.mutex.Unlock()
+		} else {
+			for _, c := range clients {
+				ip, err := upnp.GetExternalIPAddress(modeCtx, c)
+				if modeCtx.Err() != nil {
+					return nil
+				}
+				if err != nil {
+					log.Error("unable to find IGD2 Gateway address", "err", err)
+				}
+				log.Info("Found UPNP IGD2 Gateway address", "ip", ip)
+			}
+			// Refresh can hold a Service lock that the mode's workers need for teardown.
+			wg.Go(func() {
+				sm.refreshUPNP(modeCtx)
+			})
+		}
+	}
+	sm.recoverNodeLabels(modeCtx)
+	wg.Go(func() {
+		sm.svcProcessor.RunNodeLabelReconcile(modeCtx, sm.nodeLabelManager)
 	})
 
 	if sm.config.EnableControlPlane {
@@ -445,6 +479,52 @@ func (sm *Manager) startMode(ctx context.Context) error {
 		<-modeCtx.Done()
 	}
 	return nil
+}
+
+// nodeLabelRecoveryTimeout bounds the startup check of node labels left by an
+// earlier kube-vip process, so an unreachable API server only delays startup.
+const nodeLabelRecoveryTimeout = 10 * time.Second
+
+// recoverNodeLabels removes node labels this node no longer owns. It runs
+// before the control plane and Services start adding their own labels.
+func (sm *Manager) recoverNodeLabels(ctx context.Context) {
+	if sm.nodeLabelManager == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, nodeLabelRecoveryTimeout)
+	defer cancel()
+	if err := sm.svcProcessor.RecoverNodeLabels(ctx, sm.nodeLabelManager); err != nil {
+		log.Warn("unable to recover node labels", "err", err)
+	}
+}
+
+// nodeLabelShutdownTimeout bounds all node label API calls on exit, so an
+// unreachable API server cannot hold up kube-vip shutdown.
+const nodeLabelShutdownTimeout = 5 * time.Second
+
+// cleanupNodeLabels removes the labels of this instance in one bounded pass
+// after all Services and the control plane have stopped. Only instances
+// running the control plane remove kube-vip.io/has-ip, which another kube-vip
+// deployment on this node may own.
+func (sm *Manager) cleanupNodeLabels() {
+	if sm.nodeLabelManager == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), nodeLabelShutdownTimeout)
+	defer cancel()
+
+	keys := slices.DeleteFunc(kubevip.GetKeysForCleanup(), func(key string) bool {
+		return (key == kubevip.HasIP && !sm.config.EnableControlPlane) ||
+			(key == kubevip.ServiceProvided && !sm.config.EnableServices)
+	})
+	if err := sm.nodeLabelManager.CleanUpLabels(ctx, keys); err != nil {
+		log.Error("unable to clean up node labels", "err", err)
+	}
+	if sm.config.EnableServices {
+		if err := sm.svcProcessor.RemoveStaleNodeLabels(ctx, sm.nodeLabelManager); err != nil {
+			log.Error("unable to remove service node labels", "err", err)
+		}
+	}
 }
 
 func (sm *Manager) waitForShutdown(ctx context.Context, cancel context.CancelFunc, cpCluster *cluster.Cluster) {

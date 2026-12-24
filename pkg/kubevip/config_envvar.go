@@ -32,6 +32,10 @@ const (
 
 	// vipLogLevel - defines the level of logging to produce (5 being the most verbose)
 	vipLogLevel = "vip_loglevel"
+	// vipLogFormat selects the log output format: text or json.
+	vipLogFormat = "vip_logformat"
+	// vipLogTimestampFormat selects the JSON timestamp encoding: rfc3339 or unix-ms.
+	vipLogTimestampFormat = "vip_logtimestampformat"
 
 	// instanceName identifies this kube-vip deployment when naming host-global resources
 	instanceName = "instance_name"
@@ -65,6 +69,9 @@ const (
 
 	// egressWithNftables - enables using nftables over iptables
 	egressWithNftables = "egress_withnftables"
+
+	// egressVerificationInterval sets the interval in seconds between native SNAT rule checks.
+	egressVerificationInterval = "egress_verification_interval"
 
 	// perServiceElectionOnDemand - enables kube-vip to use per-service election for annotated services
 	perServiceElectionOnDemand = "per_service_election_on_demand"
@@ -131,16 +138,26 @@ const (
 	bgpHoldTime = "bgp_hold_time"
 	// bgpKeepaliveInterval defines bgp timers keepalive interval
 	bgpKeepaliveInterval = "bgp_keepalive_interval"
-	// controlPlaneHealthCheckAddress defines the URL for control-plane health checks (BGP route withdrawal)
+	// bgpCommunities defines the comma-separated BGP communities attached to advertised routes
+	bgpCommunities = "bgp_communities"
+	// bgpLargeCommunities defines the comma-separated BGP large communities attached to advertised routes
+	bgpLargeCommunities = "bgp_large_communities"
+	// controlPlaneHealthCheckAddress defines the URL for control-plane health checks
 	controlPlaneHealthCheckAddress = "control_plane_health_check_address"
 	// controlPlaneHealthCheckPeriodSeconds defines the period between control-plane health checks
 	controlPlaneHealthCheckPeriodSeconds = "control_plane_health_check_period_seconds"
 	// controlPlaneHealthCheckTimeoutSeconds defines the timeout for each control-plane health check request
 	controlPlaneHealthCheckTimeoutSeconds = "control_plane_health_check_timeout_seconds"
-	// controlPlaneHealthCheckFailureThreshold defines consecutive failures before BGP route withdrawal
+	// controlPlaneHealthCheckFailureThreshold defines consecutive failures before BGP route withdrawal or ARP leadership loss
 	controlPlaneHealthCheckFailureThreshold = "control_plane_health_check_failure_threshold"
 	// controlPlaneHealthCheckCAPath defines the path to a CA certificate for control-plane health check TLS verification
 	controlPlaneHealthCheckCAPath = "control_plane_health_check_ca_path"
+	// controlPlaneHealthCheckClientCertPath defines the path to a client certificate for control-plane health checks
+	controlPlaneHealthCheckClientCertPath = "control_plane_health_check_client_cert_path"
+	// controlPlaneHealthCheckClientKeyPath defines the path to the matching client key for control-plane health checks
+	controlPlaneHealthCheckClientKeyPath = "control_plane_health_check_client_key_path"
+	// controlPlaneHealthCheckGateVIP adds the VIP only while the control-plane health check passes
+	controlPlaneHealthCheckGateVIP = "control_plane_health_check_gate_vip"
 
 	// zebraEnable defines if Zebra integraton should be enabled
 	zebraEnable = "zebra_enable"
@@ -150,6 +167,13 @@ const (
 	zebraVersion = "zebra_version"
 	// zebraSoftwareName specifies Software Name for Zebra
 	zebraSoftwareName = "zebra_software_name"
+
+	// bgpBMPServers defines the comma-separated BGP Monitoring Protocol stations
+	bgpBMPServers = "bgp_bmp_servers"
+	// bgpBMPPolicy defines the BMP route monitoring policy
+	bgpBMPPolicy = "bgp_bmp_policy"
+	// bgpBMPStatisticsTimeout defines the interval in seconds between BMP Statistics Reports
+	bgpBMPStatisticsTimeout = "bgp_bmp_statistics_timeout"
 
 	// mpbgpNexthop defines MPBGP mode
 	mpbgpNexthop = "mpbgp_nexthop"

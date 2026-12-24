@@ -3,8 +3,6 @@ package cmd
 import (
 	"fmt"
 
-	log "log/slog"
-
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
 	"github.com/spf13/cobra"
 )
@@ -63,41 +61,37 @@ The manifest is generated based on the current configuration flags set on the ro
 
 Example:
   kube-vip manifest pod --interface eth0 --vip 10.0.0.100 --controlplane | kubectl apply -f -`,
-	Run: func(cmd *cobra.Command, _ []string) {
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		cmd.SilenceUsage = true
 		var err error
 
 		initConfig.LoadBalancers = append(initConfig.LoadBalancers, initLoadBalancer)
 		if err := kubevip.ParseEnvironment(&initConfig); err != nil {
-			log.Error("parsing environment", "err", err)
-			return
+			return fmt.Errorf("parsing environment: %w", err)
 		}
 		if err := initConfig.Validate(); err != nil {
-			log.Error("validating configuration", "err", err)
-			return
+			return fmt.Errorf("validating configuration: %w", err)
 		}
 
 		// The control plane has a requirement for a VIP being specified
 		if initConfig.EnableControlPlane && (initConfig.VIP == "" && initConfig.Address == "" && !initConfig.DDNS) {
-			_ = cmd.Help()
-			log.Error("no address is specified for kube-vip to expose services on")
-			return
+			return fmt.Errorf("no address is specified for kube-vip to expose services on")
 		}
 
 		// Ensure there is an address to generate the CIDR from
 		if initConfig.VIPSubnet == "" && initConfig.Address != "" {
 			initConfig.VIPSubnet, err = GenerateCidrRange(initConfig.Address, initConfig.DNSMode)
 			if err != nil {
-				log.Error("config parse", "err", err)
-				return
+				return fmt.Errorf("generating CIDR: %w", err)
 			}
 		}
 
 		cfg, err := kubevip.GeneratePodManifestFromConfig(&initConfig, image, Release.Version, inCluster)
 		if err != nil {
-			log.Error("unable to create manifest", "err", err)
-			return
+			return fmt.Errorf("unable to create manifest: %w", err)
 		}
-		fmt.Println(cfg) // output manifest to stdout
+		_, err = fmt.Fprintln(cmd.OutOrStdout(), cfg)
+		return err
 	},
 }
 
@@ -115,40 +109,36 @@ All other standard kube-vip flags (--interface, --vip, --enableARP, --enableBGP,
 
 Example:
   kube-vip manifest daemonset --interface eth0 --vip 192.168.1.100 --controlplane --taint | kubectl apply -f -`,
-	Run: func(cmd *cobra.Command, _ []string) {
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		cmd.SilenceUsage = true
 		var err error
 
 		initConfig.LoadBalancers = append(initConfig.LoadBalancers, initLoadBalancer)
 		if err := kubevip.ParseEnvironment(&initConfig); err != nil {
-			log.Error("parsing environment", "err", err)
-			return
+			return fmt.Errorf("parsing environment: %w", err)
 		}
 		if err := initConfig.Validate(); err != nil {
-			log.Error("validating configuration", "err", err)
-			return
+			return fmt.Errorf("validating configuration: %w", err)
 		}
 		// The control plane has a requirement for a VIP being specified
 		if initConfig.EnableControlPlane && (initConfig.VIP == "" && initConfig.Address == "" && !initConfig.DDNS) {
-			_ = cmd.Help()
-			log.Error("no address is specified for kube-vip to expose services on")
-			return
+			return fmt.Errorf("no address is specified for kube-vip to expose services on")
 		}
 
 		// Ensure there is an address to generate the CIDR from
 		if initConfig.VIPSubnet == "" && initConfig.Address != "" {
 			initConfig.VIPSubnet, err = GenerateCidrRange(initConfig.Address, initConfig.DNSMode)
 			if err != nil {
-				log.Error("config parse", "err", err)
-				return
+				return fmt.Errorf("generating CIDR: %w", err)
 			}
 		}
 
 		cfg, err := kubevip.GenerateDaemonsetManifestFromConfig(&initConfig, image, Release.Version, inCluster, taint)
 		if err != nil {
-			log.Error("unable to create manifest", "err", err)
-			return
+			return fmt.Errorf("unable to create manifest: %w", err)
 		}
-		fmt.Println(cfg) // output manifest to stdout
+		_, err = fmt.Fprintln(cmd.OutOrStdout(), cfg)
+		return err
 	},
 }
 
@@ -167,22 +157,20 @@ The output is a multi-document YAML (separated by '---'). It is safe to apply di
   kube-vip manifest rbac --role --rolebinding | kubectl apply -f -
 
 Without --role, it generates a ClusterRole and ClusterRoleBinding, which is the default behaviour and suitable for most cluster-wide deployments.`,
-	Run: func(cmd *cobra.Command, _ []string) {
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		cmd.SilenceUsage = true
+
 		initConfig.LoadBalancers = append(initConfig.LoadBalancers, initLoadBalancer)
 		if err := kubevip.ParseEnvironment(&initConfig); err != nil {
-			log.Error("parsing environment", "err", err)
-			return
+			return fmt.Errorf("parsing environment: %w", err)
 		}
 		if err := initConfig.Validate(); err != nil {
-			log.Error("validating configuration", "err", err)
-			return
+			return fmt.Errorf("validating configuration: %w", err)
 		}
 
 		// The control plane has a requirement for a VIP being specified
 		if initConfig.EnableControlPlane && (initConfig.VIP == "" && initConfig.Address == "" && !initConfig.DDNS) {
-			_ = cmd.Help()
-			log.Error("no address is specified for kube-vip to expose services on")
-			return
+			return fmt.Errorf("no address is specified for kube-vip to expose services on")
 		}
 
 		// Ensure there is an address to generate the CIDR from
@@ -190,8 +178,7 @@ Without --role, it generates a ClusterRole and ClusterRoleBinding, which is the 
 			var err error
 			initConfig.VIPSubnet, err = GenerateCidrRange(initConfig.Address, initConfig.DNSMode)
 			if err != nil {
-				log.Error("generating VIPSubnet", "err", err)
-				return
+				return fmt.Errorf("generating VIPSubnet: %w", err)
 			}
 		}
 		saCfg := kubevip.GenerateSA(&initConfig)
@@ -201,12 +188,12 @@ Without --role, it generates a ClusterRole and ClusterRoleBinding, which is the 
 		}
 		roleBindingCfg := kubevip.GenerateRoleBinding(rolebinding, saCfg, roleCfg)
 
-		// Output the YAML manifests to stdout
-		fmt.Println("---") // Separator for YAML documents
-		fmt.Println(kubevip.TransformApplyObjectToManifest(saCfg))
-		fmt.Println("---") // Separator for YAML documents
-		fmt.Println(kubevip.TransformApplyObjectToManifest(roleCfg))
-		fmt.Println("---") // Separator for YAML documents
-		fmt.Println(kubevip.TransformApplyObjectToManifest(roleBindingCfg))
+		// Output the YAML manifests to stdout, each one after a YAML document separator
+		for _, manifest := range []any{saCfg, roleCfg, roleBindingCfg} {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "---\n%s\n", kubevip.TransformApplyObjectToManifest(manifest)); err != nil {
+				return err
+			}
+		}
+		return nil
 	},
 }

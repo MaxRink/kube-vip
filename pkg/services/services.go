@@ -304,7 +304,7 @@ func (p *Processor) configureService(ctx context.Context, svcCtx *servicecontext
 	}
 
 	// is not a global leader election mode
-	if p.config.EnableServicesElection || (!p.config.EnableARP && !p.config.EnableLeaderElection) || (!p.config.EnableARP && !p.config.EnableRoutingTable) {
+	if kubevip.UsesServiceElection(p.config, svc) || (!p.config.EnableARP && !p.config.EnableLeaderElection) || (!p.config.EnableARP && !p.config.EnableRoutingTable) {
 		if err := endpoints.StartService(ctx, svc, inst, p.bgpServer, wg); err != nil {
 			return fmt.Errorf("start service datapath: %w", err)
 		}
@@ -384,91 +384,40 @@ func (p *Processor) configureService(ctx context.Context, svcCtx *servicecontext
 		}
 	}
 
-	// Check if egress is enabled on the service, if so we'll need to configure some rules
-	if egressService.Annotations[kubevip.Egress] == "true" && len(serviceIPs) > 0 {
-		log.Debug("[service] enabling egress", "service", egressService.Name, "namespace", egressService.Namespace)
-		// If we'er not using NFtables, then ensure that the correct iptables modules are loaded
-		if p.config.EgressWithNftables {
-			// Ensure that kernel modules are loaded and report back missing modules.
-			err := p.nftablesCheck()
-			if err != nil {
-				log.Warn("[service] configuring nft egress", "service", svc.Name, "namespace", svc.Namespace, "err", err)
-			}
-		} else {
-			// Ensure that kernel modules are loaded and report back missing modules.
-			err := p.iptablesCheck()
-			if err != nil {
-				log.Warn("[service] configuring egress", "service", svc.Name, "namespace", svc.Namespace, "err", err)
-			}
+	if egressService.Annotations[kubevip.Egress] == "true" {
+		var state *serviceEgressState
+		if p.usesInternalEgress(egressService) {
+			state = &serviceEgressState{instance: inst, ctx: ctx, wg: wg}
+			p.serviceEgress.Store(inst.UID(), state)
 		}
-		var podIP string
-		errList := []error{}
-		configuredRules := 0
-		useInternalNftables := egressService.Annotations[kubevip.EgressInternal] != "" || p.config.EgressWithNftables
-		preparedFamilies := map[bool]bool{}
-
-		// Should egress be IPv6
-		if egressService.Annotations[kubevip.EgressIPv6] == "true" {
-			// Does the service have an active IPv6 endpoint
-			if egressService.Annotations[kubevip.ActiveEndpointIPv6] != "" {
-				for _, serviceIP := range serviceIPs {
-					if !p.config.EnableEndpoints && utils.IsIPv6(serviceIP) {
-
-						podIP = egressService.Annotations[kubevip.ActiveEndpointIPv6]
-						if useInternalNftables && !preparedFamilies[true] {
-							if err := p.prepareEgressNftablesTable(string(egressService.UID), true); err != nil {
-								errList = append(errList, err)
-								continue
-							}
-							preparedFamilies[true] = true
-						}
-
-						applied := false
-						err := p.configureEgress(ctx, serviceIP, podIP, egressService.Namespace, string(egressService.UID), egressService.Annotations, &applied)
-						if err != nil {
-							errList = append(errList, err)
-							log.Warn("[service] configuring egress IPv6", "service", egressService.Name, "namespace", egressService.Namespace, "err", err)
-						} else if applied {
-							configuredRules++
-						}
-					}
-				}
+		if len(serviceIPs) > 0 {
+			checkKernel, warning := p.iptablesCheck, "[service] configuring egress"
+			if p.config.EgressWithNftables {
+				checkKernel, warning = p.nftablesCheck, "[service] configuring nft egress"
 			}
-		} else if egressService.Annotations[kubevip.ActiveEndpoint] != "" { // Not expected to be IPv6, so should be an IPv4 address
-			for _, serviceIP := range serviceIPs {
-				podIPs := egressService.Annotations[kubevip.ActiveEndpoint]
-				if !p.config.EnableEndpoints && utils.IsIPv6(serviceIP) {
-					podIPs = egressService.Annotations[kubevip.ActiveEndpointIPv6]
-				}
-				ipv6 := utils.IsIPv6(serviceIP)
-				if useInternalNftables && !preparedFamilies[ipv6] {
-					if err := p.prepareEgressNftablesTable(string(egressService.UID), ipv6); err != nil {
-						errList = append(errList, err)
-						continue
-					}
-					preparedFamilies[ipv6] = true
-				}
-				applied := false
-				err := p.configureEgress(ctx, serviceIP, podIPs, egressService.Namespace, string(egressService.UID), egressService.Annotations, &applied)
-				if err != nil {
-					errList = append(errList, err)
-					log.Warn("[service] configuring egress IPv4", "service", egressService.Name, "namespace", egressService.Namespace, "err", err)
-				} else if applied {
-					configuredRules++
-				}
+			if err := checkKernel(); err != nil {
+				log.Warn(warning, "service", svc.Name, "namespace", svc.Namespace, "err", err)
 			}
-		}
-		if len(errList) == 0 {
-			if configuredRules > 0 && useInternalNftables {
-				if err := p.updateEgressNftablesTableAnnotation(ctx, egressService); err != nil {
-					return err
-				}
+			if err := p.reconcileServiceEgress(ctx, svcCtx, inst, egressService, false); err != nil {
+				log.Warn("configuring egress", "service", svc.Name, "namespace", svc.Namespace, "error", err)
+			}
+			if state != nil && kubevip.UsesServiceElection(p.config, egressService) {
+				p.startEgressVerification(state, svcCtx)
 			}
 		}
 	}
 
-	labels := generateLabelsFromService(svc, kubevip.ServiceProvided)
-	if err := p.nodeLabelManager.AddLabel(labels); err != nil {
+	labels := generateLabelsFromService(svc)
+	// Claim the label before adding it, so neither a stale label sweep nor the
+	// teardown of a replaced Service with the same name removes it.
+	added, err := p.claimNodeLabels(ctx, inst.UID(), labels)
+	if err != nil {
+		return err
+	}
+	err = p.nodeLabelManager.AddLabel(labels)
+	added()
+	if err != nil {
+		p.releaseNodeLabels(inst.UID())
 		return fmt.Errorf("error adding label to node: %w", err)
 	}
 	inst.LabelAdded = true
@@ -611,29 +560,57 @@ func (p *Processor) deleteServiceInstance(ctx context.Context, expected *instanc
 	return p.deleteCurrentService(ctx, expected)
 }
 
-// deleteCurrentService removes the supplied tracked instance. The caller must
-// hold the Service lock for serviceInstance.UID().
-func (p *Processor) deleteCurrentService(ctx context.Context, serviceInstance *instance.Instance) error {
-	if serviceInstance.LabelAdded {
-		labels := generateLabelsFromService(serviceInstance.ServiceSnapshot, kubevip.ServiceProvided)
-		if err := p.nodeLabelManager.RemoveLabel(labels); err != nil {
-			return fmt.Errorf("error removing label from node: %w", err)
-		}
+// releaseServiceDatapath detaches serviceInstance and stops its datapath. It
+// reports whether serviceInstance was still tracked.
+func (p *Processor) releaseServiceDatapath(ctx context.Context, serviceInstance *instance.Instance) (bool, error) {
+	if serviceInstance == nil {
+		return false, nil
 	}
-
 	p.serviceCleanupMu.Lock()
 	defer p.serviceCleanupMu.Unlock()
 	removed, updatedInstances := p.detachServiceInstance(serviceInstance.UID())
 	if removed != serviceInstance {
-		return nil
+		return false, nil
 	}
 	if err := endpoints.CleanupService(ctx, p.config, p.bgpServer, p.routeMgr, p.TunnelMgr, serviceInstance, updatedInstances); err != nil {
 		p.appendServiceInstance(serviceInstance)
-		return fmt.Errorf("cleanup service datapath: %w", err)
+		return false, fmt.Errorf("cleanup service datapath: %w", err)
 	}
 
-	log.Info("Removed instance from manager", "uid", serviceInstance.UID(), "name", serviceInstance.ServiceSnapshot.Name, "remaining advertised services", len(updatedInstances))
+	serviceName := ""
+	if serviceInstance.ServiceSnapshot != nil {
+		serviceName = serviceInstance.ServiceSnapshot.Name
+	}
+	log.Info("Removed instance from manager", "uid", serviceInstance.UID(), "name", serviceName, "remaining advertised services", len(updatedInstances))
 
+	return true, nil
+}
+
+// deleteCurrentService removes the supplied tracked instance. The caller must
+// hold the Service lock for serviceInstance.UID().
+//
+// The node label is removed after the datapath, so an unreachable API server
+// cannot keep the VIP on this node. A label claimed meanwhile by a recreated
+// Service with the same name is kept.
+func (p *Processor) deleteCurrentService(ctx context.Context, serviceInstance *instance.Instance) error {
+	removed, err := p.releaseServiceDatapath(ctx, serviceInstance)
+	if err != nil || !removed {
+		return err
+	}
+	p.releaseNodeLabels(serviceInstance.UID())
+
+	if serviceInstance.LabelAdded && serviceInstance.ServiceSnapshot != nil && p.nodeLabelManager != nil {
+		if p.shuttingDown.Load() {
+			log.Debug("leaving node label to shutdown cleanup", "uid", serviceInstance.UID())
+			return nil
+		}
+		labels := generateLabelsFromService(serviceInstance.ServiceSnapshot)
+		if err := p.removeUnclaimedNodeLabels(ctx, labels, func(_ context.Context, labels map[string]string) error {
+			return p.nodeLabelManager.RemoveLabel(labels)
+		}); err != nil {
+			return fmt.Errorf("error removing label from node: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -663,6 +640,15 @@ func (p *Processor) updateEgressConfiguration(ctx context.Context, svcCtx *servi
 		return nil
 	}
 
+	state := p.egressState(i)
+	if state != nil && state.ctx.Err() != nil {
+		return nil
+	}
+	if state != nil && state.retry != nil && !svcCtx.ReadinessGenerationCurrent(state.retry.readiness) {
+		state.cancelRetry()
+	}
+	hasPendingRetry := state != nil && state.retry != nil
+
 	oldIPv4 := i.ServiceSnapshot.Annotations[kubevip.ActiveEndpoint]
 	newIPv4 := svc.Annotations[kubevip.ActiveEndpoint]
 	oldIPv6 := i.ServiceSnapshot.Annotations[kubevip.ActiveEndpointIPv6]
@@ -671,7 +657,7 @@ func (p *Processor) updateEgressConfiguration(ctx context.Context, svcCtx *servi
 	newEgressIPv6 := svc.Annotations[kubevip.EgressIPv6] == "true"
 
 	// Skip update if neither endpoints nor the selected egress family changed.
-	if oldIPv4 == newIPv4 && oldIPv6 == newIPv6 && oldEgressIPv6 == newEgressIPv6 {
+	if !hasPendingRetry && oldIPv4 == newIPv4 && oldIPv6 == newIPv6 && oldEgressIPv6 == newEgressIPv6 {
 		return nil
 	}
 
@@ -689,6 +675,13 @@ func (p *Processor) updateEgressConfiguration(ctx context.Context, svcCtx *servi
 			current.Annotations[k] = v
 		}
 		svc = current
+	}
+
+	if hasPendingRetry {
+		if sameEgressWork(state.retry.desired, svc) {
+			return nil
+		}
+		state.cancelRetry()
 	}
 
 	log.Info("[service] updating egress configuration",
@@ -726,81 +719,7 @@ func (p *Processor) updateEgressConfiguration(ctx context.Context, svcCtx *servi
 		}
 	}
 
-	// Apply new egress rules with updated endpoint
-	serviceIPs, _ := instance.FetchServiceAddresses(svc)
-	errList := []error{}
-	configuredRules := 0
-	useInternalNftables := svc.Annotations[kubevip.EgressInternal] != "" || p.config.EgressWithNftables
-	preparedFamilies := map[bool]bool{}
-
-	// Check if egress should be IPv6
-	if svc.Annotations[kubevip.EgressIPv6] == "true" {
-		// Does the service have an active IPv6 endpoint
-		if newIPv6 != "" {
-			for _, serviceIP := range serviceIPs {
-				if !p.config.EnableEndpoints && utils.IsIPv6(serviceIP) {
-					podIP := newIPv6
-					if useInternalNftables && !preparedFamilies[true] {
-						if err := p.prepareEgressNftablesTable(string(svc.UID), true); err != nil {
-							errList = append(errList, err)
-							continue
-						}
-						preparedFamilies[true] = true
-					}
-					applied := false
-					err := p.configureEgress(ctx, serviceIP, podIP, svc.Namespace, string(svc.UID), svc.Annotations, &applied)
-					if err != nil {
-						errList = append(errList, err)
-						log.Warn("[service] configuring egress IPv6", "service", svc.Name, "namespace", svc.Namespace, "err", err)
-					} else if applied {
-						configuredRules++
-					}
-				}
-			}
-		}
-	} else if newIPv4 != "" { // Not expected to be IPv6, so should be an IPv4 address
-		for _, serviceIP := range serviceIPs {
-			podIPs := newIPv4
-			if !p.config.EnableEndpoints && utils.IsIPv6(serviceIP) {
-				podIPs = newIPv6
-			}
-			ipv6 := utils.IsIPv6(serviceIP)
-			if useInternalNftables && !preparedFamilies[ipv6] {
-				if err := p.prepareEgressNftablesTable(string(svc.UID), ipv6); err != nil {
-					errList = append(errList, err)
-					continue
-				}
-				preparedFamilies[ipv6] = true
-			}
-			applied := false
-			err := p.configureEgress(ctx, serviceIP, podIPs, svc.Namespace, string(svc.UID), svc.Annotations, &applied)
-			if err != nil {
-				errList = append(errList, err)
-				log.Warn("[service] configuring egress IPv4", "service", svc.Name, "namespace", svc.Namespace, "err", err)
-			} else if applied {
-				configuredRules++
-			}
-		}
-	}
-
-	if len(errList) > 0 {
-		return fmt.Errorf("errors configuring egress: %v", errList)
-	}
-	if configuredRules > 0 && useInternalNftables {
-		if err := p.updateEgressNftablesTableAnnotation(ctx, svc); err != nil {
-			return err
-		}
-	}
-
-	// Update the service snapshot to reflect the new state
-	// NOTE: Do NOT call UpdateServiceAnnotation here - the annotation was already updated
-	// by the endpoint processor, which is why we're being called in the first place.
-	// Calling it again would create an infinite loop of Modified events.
-	// svc is already a DeepCopy from the endpoint processor, so no need to copy again.
-	i.ServiceSnapshot = svc
-
-	log.Info("[service] egress configuration updated successfully", "service", svc.Name, "namespace", svc.Namespace)
-	return nil
+	return p.reconcileServiceEgress(ctx, svcCtx, i, svc, true)
 }
 
 // upnpLeaseDurationForService determines the UPNP lease duration for a given service, based on its annotations.
@@ -890,19 +809,23 @@ func (p *Processor) upnpMap(ctx context.Context, s *instance.Instance) {
 	// If upnp is enabled then update the gateway/router with the address
 	// TODO - check if this implementation for dualstack is correct
 
-	gateways := upnp.GetGatewayClients(ctx)
+	mapUPNPForwards(ctx, s, upnp.GetGatewayClients(ctx))
+}
 
+func mapUPNPForwards(ctx context.Context, s *instance.Instance, gateways []upnp.Gateway) {
 	// Determine desired UPNP TTL / "lease duration". Passed into the library as integer seconds from now, as the
 	// underlying XML API wants integer seconds.
 	leaseDurationSec := upnpLeaseDurationForServiceSec(s)
 
-	// Reset Gateway IPs to remove stale addresses
-	s.UPNPGatewayIPs = make([]string, 0)
+	gatewayIPs := make([]string, 0)
 
 	vips, _ := instance.FetchServiceAddresses(s.ServiceSnapshot)
 	for _, vip := range vips {
 		for _, port := range s.ServiceSnapshot.Spec.Ports {
 			for _, gw := range gateways {
+				if ctx.Err() != nil {
+					return
+				}
 
 				forwardSucessful := false
 				if gw.WANIPv6FirewallControlClient != nil {
@@ -921,9 +844,9 @@ func (p *Processor) upnpMap(ctx context.Context, s *instance.Instance) {
 				if !forwardSucessful {
 					log.Info("[UPNP] Adding map", "vip", vip, "port", port.Port, "service", s.ServiceSnapshot.Name, "leaseDurationSec", leaseDurationSec)
 
-					portMappingErr := gw.ConnectionClient.AddPortMapping("0.0.0.0", uint16(port.Port), strings.ToUpper(string(port.Protocol)), uint16(port.Port), vip, true, s.ServiceSnapshot.Name, leaseDurationSec) //nolint  TODO
+					portMappingErr := upnp.AddPortMapping(ctx, gw.ConnectionClient, "0.0.0.0", uint16(port.Port), strings.ToUpper(string(port.Protocol)), uint16(port.Port), vip, true, s.ServiceSnapshot.Name, leaseDurationSec) //nolint TODO
 					if portMappingErr == nil {
-						ip, err := gw.ConnectionClient.GetExternalIPAddress()
+						ip, err := upnp.GetExternalIPAddress(ctx, gw.ConnectionClient)
 						if err != nil {
 							// Log the error but continue on the off chance the mapping was successful
 							log.Error("[UPNP] Unable to get external IP address from gateway", "service", s.ServiceSnapshot.Name, "port", port.Port, "err", err)
@@ -938,18 +861,20 @@ func (p *Processor) upnpMap(ctx context.Context, s *instance.Instance) {
 				}
 
 				if forwardSucessful {
-					ip, err := gw.ConnectionClient.GetExternalIPAddress()
+					ip, err := upnp.GetExternalIPAddress(ctx, gw.ConnectionClient)
 					if err == nil {
-						s.UPNPGatewayIPs = append(s.UPNPGatewayIPs, ip)
+						gatewayIPs = append(gatewayIPs, ip)
 					}
 				}
 			}
 		}
 	}
 
-	// Remove duplicate IPs
-	slices.Sort(s.UPNPGatewayIPs)
-	s.UPNPGatewayIPs = slices.Compact(s.UPNPGatewayIPs)
+	if ctx.Err() == nil {
+		// Replace stale gateway IPs after a completed refresh.
+		slices.Sort(gatewayIPs)
+		s.UPNPGatewayIPs = slices.Compact(gatewayIPs)
+	}
 }
 
 // updateStatus reads and updates tracked instance state. The caller must hold the
@@ -1104,6 +1029,9 @@ func (p *Processor) RefreshUPNPForwards(ctx context.Context) {
 
 			log.Info("[UPNP] Refreshing Instances", "number of instances", len(instances))
 			for _, serviceInstance := range instances {
+				if ctx.Err() != nil {
+					return
+				}
 				p.refreshUPNPForward(ctx, serviceInstance)
 			}
 		}
@@ -1122,17 +1050,35 @@ func (p *Processor) refreshUPNPForward(ctx context.Context, serviceInstance *ins
 	}()
 
 	service := &v1.Service{ObjectMeta: metav1.ObjectMeta{UID: uid}}
-	if p.findServiceInstance(service) != serviceInstance {
+	if ctx.Err() != nil || p.findServiceInstance(service) != serviceInstance {
 		return
 	}
-	p.upnpMap(ctx, serviceInstance)
-	if err := p.updateStatus(ctx, serviceInstance); err != nil {
+	svcCtx, err := p.getServiceContext(uid)
+	if err != nil {
+		log.Warn("[UPNP] looking up Service context", "uid", uid, "err", err)
+		return
+	}
+	if svcCtx == nil || svcCtx.Ctx.Err() != nil {
+		return
+	}
+
+	// Service teardown cancels its context before waiting for this lock.
+	refreshCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopServiceCancellation := context.AfterFunc(svcCtx.Ctx, cancel)
+	defer stopServiceCancellation()
+
+	p.upnpMap(refreshCtx, serviceInstance)
+	if refreshCtx.Err() != nil {
+		return
+	}
+	if err := p.updateStatus(refreshCtx, serviceInstance); err != nil && refreshCtx.Err() == nil {
 		log.Warn("[UPNP] Error updating service", "ip", serviceInstance.ServiceSnapshot.Name, "err", err)
 	}
 }
 
-// GenerateLabelFromService generates a label key and value for the given service
-func generateLabelsFromService(svc *v1.Service, labelKey string) map[string]string {
+// generateLabelsFromService generates the service-provided node label for svc.
+func generateLabelsFromService(svc *v1.Service) map[string]string {
 	addresses, _ := instance.FetchServiceAddresses(svc)
 
 	sanitized := make([]string, len(addresses))
@@ -1141,6 +1087,6 @@ func generateLabelsFromService(svc *v1.Service, labelKey string) map[string]stri
 	}
 
 	return map[string]string{
-		fmt.Sprintf("%s/%s.%s", labelKey, svc.Name, svc.Namespace): strings.Join(sanitized, "_"),
+		fmt.Sprintf("%s/%s.%s", kubevip.ServiceProvided, svc.Name, svc.Namespace): strings.Join(sanitized, "_"),
 	}
 }

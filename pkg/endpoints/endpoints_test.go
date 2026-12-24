@@ -21,7 +21,7 @@ import (
 )
 
 func TestShouldAllowReconcileWithoutEndpoints(t *testing.T) {
-	if shouldAllowReconcileWithoutEndpoints(nil) {
+	if AllowsReconcileWithoutEndpoints(nil) {
 		t.Fatal("nil service should not be allowed")
 	}
 
@@ -29,15 +29,20 @@ func TestShouldAllowReconcileWithoutEndpoints(t *testing.T) {
 		Spec:       v1.ServiceSpec{ExternalTrafficPolicy: v1.ServiceExternalTrafficPolicyTypeCluster},
 		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{kubevip.AllowReconcileWithoutEndpoints: "true"}},
 	}
-	if !shouldAllowReconcileWithoutEndpoints(clusterOptIn) {
+	if !AllowsReconcileWithoutEndpoints(clusterOptIn) {
 		t.Fatal("cluster service with opt-in annotation should be allowed")
+	}
+	forwardingNode := clusterOptIn.DeepCopy()
+	forwardingNode.Annotations[kubevip.BGPForwardingNode] = "true"
+	if AllowsReconcileWithoutEndpoints(forwardingNode) {
+		t.Fatal("forwarding-node advertisements always require endpoints")
 	}
 
 	localOptIn := &v1.Service{
 		Spec:       v1.ServiceSpec{ExternalTrafficPolicy: v1.ServiceExternalTrafficPolicyTypeLocal},
 		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{kubevip.AllowReconcileWithoutEndpoints: "true"}},
 	}
-	if shouldAllowReconcileWithoutEndpoints(localOptIn) {
+	if AllowsReconcileWithoutEndpoints(localOptIn) {
 		t.Fatal("local service should not be allowed")
 	}
 }
@@ -583,5 +588,108 @@ func TestReconcileServicesElectionDoesNotStartElectionLoop(t *testing.T) {
 	case <-generation.Lost():
 		t.Fatal("endpoint reconciliation unexpectedly reset readiness")
 	default:
+	}
+}
+
+// TestGetAllEndpointsPublishNotReadyAddresses asserts endpoints of a Service
+// with publishNotReadyAddresses are used under both traffic policies even when
+// their Pods are not serving yet, while Local policy still requires locality.
+func TestGetAllEndpointsPublishNotReadyAddresses(t *testing.T) {
+	ready, notServing, notTerminating := true, false, false
+	localNode, remoteNode := "worker-a", "worker-b"
+
+	tests := []struct {
+		name   string
+		policy v1.ServiceExternalTrafficPolicy
+		node   string
+		want   int
+	}{
+		{"Local policy with local endpoint", v1.ServiceExternalTrafficPolicyTypeLocal, localNode, 1},
+		{"Local policy with remote endpoint", v1.ServiceExternalTrafficPolicyTypeLocal, remoteNode, 0},
+		{"Cluster policy with local endpoint", v1.ServiceExternalTrafficPolicyTypeCluster, localNode, 1},
+		{"Cluster policy with remote endpoint", v1.ServiceExternalTrafficPolicyTypeCluster, remoteNode, 1},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			service := &v1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "bootstrap", Namespace: "default"},
+				Spec: v1.ServiceSpec{
+					Type:                     v1.ServiceTypeLoadBalancer,
+					ExternalTrafficPolicy:    test.policy,
+					PublishNotReadyAddresses: true,
+				},
+			}
+			provider := providers.NewEndpointslices()
+			// The EndpointSlice controller reports ready for every endpoint of a
+			// Service with publishNotReadyAddresses, while serving follows the Pod.
+			if err := provider.LoadObject(&discoveryv1.EndpointSlice{
+				ObjectMeta:  metav1.ObjectMeta{Name: "bootstrap-1", Namespace: service.Namespace},
+				AddressType: discoveryv1.AddressTypeIPv6,
+				Endpoints: []discoveryv1.Endpoint{{
+					Addresses: []string{"2001:db8::10"},
+					NodeName:  &test.node,
+					Conditions: discoveryv1.EndpointConditions{
+						Ready:       &ready,
+						Serving:     &notServing,
+						Terminating: &notTerminating,
+					},
+				}},
+			}, func() {}); err != nil {
+				t.Fatalf("LoadObject returned error: %v", err)
+			}
+
+			worker := newGeneric(&kubevip.Config{}, provider)
+			endpoints, err := worker.getAllEndpoints(service, localNode)
+			if err != nil {
+				t.Fatalf("getAllEndpoints returned error: %v", err)
+			}
+			if len(endpoints) != test.want {
+				t.Fatalf("endpoints = %v, want %d endpoint(s)", endpoints, test.want)
+			}
+		})
+	}
+}
+
+func TestReconcileOnDemandElectionLeavesDatapathToLeader(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		wantProcess bool
+	}{
+		{name: "annotated Service is left to its election", annotations: map[string]string{kubevip.ForcePerServiceElection: "true"}},
+		{name: "unannotated Service is programmed locally", annotations: map[string]string{}, wantProcess: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			worker := &fakeWorker{endpoints: []string{"10.0.0.1"}}
+			p := &Processor{
+				config:       &kubevip.Config{PerServiceElectionOnDemand: true},
+				provider:     providers.NewEndpointslices(),
+				worker:       worker,
+				serviceLocks: noOpServiceLocker{},
+			}
+			service := &v1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-svc", Namespace: "default", UID: "test-uid", Annotations: tt.annotations},
+				Spec:       v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer, ExternalTrafficPolicy: v1.ServiceExternalTrafficPolicyTypeLocal},
+			}
+			svcCtx := servicecontext.New(context.Background())
+			defer svcCtx.Cancel()
+
+			if _, err := p.Reconcile(svcCtx, watch.Event{Type: watch.Modified, Object: &discoveryv1.EndpointSlice{}},
+				new(string), service, "node-1", &sync.WaitGroup{}, nil, nil); err != nil {
+				t.Fatalf("Reconcile returned error: %v", err)
+			}
+			if !svcCtx.IsReady() {
+				t.Fatal("endpoint reconciliation did not signal readiness")
+			}
+			if worker.processCalled != tt.wantProcess {
+				t.Fatalf("processCalled = %t, want %t", worker.processCalled, tt.wantProcess)
+			}
+		})
 	}
 }

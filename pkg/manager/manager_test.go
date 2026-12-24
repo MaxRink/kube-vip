@@ -2,6 +2,11 @@ package manager
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -13,9 +18,15 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
 	"github.com/kube-vip/kube-vip/pkg/lease"
 	"github.com/kube-vip/kube-vip/pkg/manager/worker"
+	"github.com/kube-vip/kube-vip/pkg/node/labeler"
 	"github.com/kube-vip/kube-vip/pkg/node/noop"
 	"github.com/kube-vip/kube-vip/pkg/services"
+	"github.com/kube-vip/kube-vip/pkg/upnp"
 	"github.com/stretchr/testify/assert"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 )
 
 func TestWaitForShutdownReturnsWhenContextIsCancelled(t *testing.T) {
@@ -225,4 +236,211 @@ func TestStartModeCancelsWorkersBeforeWaiting(t *testing.T) {
 	default:
 		t.Fatal("startMode returned before its worker stopped")
 	}
+}
+
+func TestStartStopsHealthServerWhenModeExits(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	config := &kubevip.Config{EnableControlPlane: true, HealthCheckPort: port}
+	processor, err := services.NewServicesProcessor(config, nil, nil, nil, nil, nil, noop.NewManager(), nil, lease.NewManager(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &Manager{
+		config:           config,
+		svcProcessor:     processor,
+		nodeLabelManager: noop.NewManager(),
+		modeWorker: func() worker.Worker {
+			return &shutdownTestWorker{start: func(context.Context) {}}
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- manager.Start(ctx)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Start did not return after the control plane exited; the health server kept it alive")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("Start relied on parent cancellation to stop the health server")
+	}
+}
+
+type shutdownTestUPNPGateway struct {
+	upnp.ConnectionClient
+	externalAddress func(context.Context) (string, error)
+}
+
+func (g shutdownTestUPNPGateway) GetExternalIPAddressCtx(ctx context.Context) (string, error) {
+	return g.externalAddress(ctx)
+}
+
+func TestStartStopsUPNPWhenModeExits(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		configureErr      error
+		terminateOnLookup bool
+	}{
+		{name: "termination during refresh"},
+		{name: "termination during gateway lookup", terminateOnLookup: true},
+		{name: "mode configuration failure", configureErr: errors.New("mode setup failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &kubevip.Config{EnableARP: true, EnableControlPlane: true, EnableUPNP: true}
+			processor, err := services.NewServicesProcessor(config, nil, nil, nil, nil, nil, noop.NewManager(), nil, lease.NewManager(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signals := make(chan os.Signal, 1)
+			refreshHoldingLock := make(chan struct{})
+			serviceLock := services.NewServiceLock()
+			const serviceUID = "service-using-upnp"
+			lookupStarted := false
+			manager := &Manager{
+				config:           config,
+				signalChan:       signals,
+				svcProcessor:     processor,
+				nodeLabelManager: noop.NewManager(),
+				discoverUPNP: func(context.Context) []upnp.ConnectionClient {
+					return []upnp.ConnectionClient{shutdownTestUPNPGateway{
+						externalAddress: func(ctx context.Context) (string, error) {
+							lookupStarted = true
+							if tc.terminateOnLookup {
+								signals <- syscall.SIGTERM
+								<-ctx.Done()
+								return "", ctx.Err()
+							}
+							return "192.0.2.1", nil
+						},
+					}}
+				},
+				refreshUPNP: func(ctx context.Context) {
+					serviceLock.Lock(serviceUID)
+					defer func() { _ = serviceLock.Unlock(serviceUID) }()
+					close(refreshHoldingLock)
+					<-ctx.Done()
+				},
+				modeWorker: func() worker.Worker {
+					return &shutdownTestWorker{
+						configure: func(context.Context, *sync.WaitGroup) error { return tc.configureErr },
+						start: func(ctx context.Context) {
+							select {
+							case <-refreshHoldingLock:
+							case <-ctx.Done():
+								return
+							}
+							signals <- syscall.SIGTERM
+							<-ctx.Done()
+							// Service teardown needs the lock held by the in-flight refresh.
+							serviceLock.Lock(serviceUID)
+							_ = serviceLock.Unlock(serviceUID)
+						},
+					}
+				},
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- manager.Start(ctx) }()
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, tc.configureErr) {
+					t.Fatalf("Start returned %v, want %v", err, tc.configureErr)
+				}
+				if tc.configureErr == nil && !lookupStarted {
+					t.Fatal("Start skipped the UPnP gateway lookup")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("UPnP worker did not stop when kube-vip shut down")
+			}
+		})
+	}
+}
+func TestCleanupNodeLabelsIsBoundedWhenAPIHangs(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		select {
+		case <-request.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	clientSet, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &kubevip.Config{
+		NodeName: "node-a", EnableControlPlane: true, EnableServices: true, EnableNodeLabeling: true,
+	}
+	nodeLabels := labeler.NewManager(config.NodeName, clientSet)
+	processor, err := services.NewServicesProcessor(config, nil, clientSet, clientSet, nil, nil, nodeLabels, nil, lease.NewManager(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &Manager{config: config, svcProcessor: processor, nodeLabelManager: nodeLabels}
+
+	done := make(chan struct{})
+	go func() {
+		manager.cleanupNodeLabels()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(nodeLabelShutdownTimeout + 2*time.Second):
+		t.Fatal("node label cleanup did not respect its shutdown budget while the API hung")
+	}
+}
+
+func TestCleanupNodeLabelsLeavesControlPlaneLabelWithoutControlPlane(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet || request.URL.Path != "/api/v1/nodes/node-a" {
+			t.Errorf("unexpected request %s %s", request.Method, request.URL.Path)
+			writer.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		node := &v1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name: "node-a", Labels: map[string]string{kubevip.HasIP: "192.0.2.1"},
+		}}
+		if err := json.NewEncoder(writer).Encode(node); err != nil {
+			t.Errorf("encode node: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	clientSet, err := kubernetes.NewForConfig(&rest.Config{
+		Host: server.URL, ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &kubevip.Config{NodeName: "node-a", EnableServices: true, EnableNodeLabeling: true}
+	nodeLabels := labeler.NewManager(config.NodeName, clientSet)
+	processor, err := services.NewServicesProcessor(config, nil, clientSet, clientSet, nil, nil, nodeLabels, nil, lease.NewManager(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &Manager{config: config, svcProcessor: processor, nodeLabelManager: nodeLabels}
+
+	manager.cleanupNodeLabels()
 }
